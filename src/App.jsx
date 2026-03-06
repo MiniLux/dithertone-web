@@ -610,12 +610,16 @@ export default function DitherToneApp(){
   const [activeTab,setActiveTab]=useState("algo");
   const [isPlaying,setIsPlaying]=useState(false);
   const [expandedCat,setExpandedCat]=useState("ERROR DIFFUSION");
+  const [isRecording,setIsRecording]=useState(false);
+  const [recordProgress,setRecordProgress]=useState(0);
 
   const canvasRef=useRef(null);
   const origCanvasRef=useRef(null);
   const videoRef=useRef(null);
   const animFrameRef=useRef(null);
   const fileInputRef=useRef(null);
+  const mediaRecorderRef=useRef(null);
+  const recordedChunksRef=useRef([]);
 
   const processImage=useCallback(()=>{
     if(!origCanvasRef.current||!canvasRef.current) return;
@@ -699,11 +703,100 @@ export default function DitherToneApp(){
     }
   },[processVideoFrame,mediaType,isPlaying]);
 
-  const download=()=>{
+  // ─── EXPORT: image (PNG) ────────────────────────────────────
+  const downloadImage=()=>{
     const c=canvasRef.current;if(!c)return;
     const link=document.createElement("a");
     link.download=`dithered-${algorithm.toLowerCase().replace(/\s+/g,"-")}.png`;
     link.href=c.toDataURL("image/png");link.click();
+  };
+
+  // ─── EXPORT: video (WebM) via MediaRecorder ────────────────
+  const startVideoExport=()=>{
+    const c=canvasRef.current;
+    const v=videoRef.current;
+    if(!c||!v) return;
+
+    // Reset video to beginning
+    v.currentTime=0;
+    recordedChunksRef.current=[];
+
+    // Pick a supported mime type
+    const mimeTypes=["video/webm;codecs=vp9","video/webm;codecs=vp8","video/webm","video/mp4"];
+    let mimeType=mimeTypes.find(t=>MediaRecorder.isTypeSupported(t))||"video/webm";
+
+    const stream=c.captureStream(30); // 30 fps
+    const recorder=new MediaRecorder(stream,{mimeType,videoBitsPerSecond:5000000});
+    mediaRecorderRef.current=recorder;
+
+    recorder.ondataavailable=(e)=>{
+      if(e.data&&e.data.size>0) recordedChunksRef.current.push(e.data);
+    };
+
+    recorder.onstop=()=>{
+      const blob=new Blob(recordedChunksRef.current,{type:mimeType});
+      const url=URL.createObjectURL(blob);
+      const link=document.createElement("a");
+      const ext=mimeType.includes("mp4")?"mp4":"webm";
+      link.download=`dithered-${algorithm.toLowerCase().replace(/\s+/g,"-")}.${ext}`;
+      link.href=url;
+      link.click();
+      URL.revokeObjectURL(url);
+      setIsRecording(false);
+      setRecordProgress(0);
+    };
+
+    // Track progress
+    const duration=v.duration||10;
+    const progressInterval=setInterval(()=>{
+      if(!videoRef.current||videoRef.current.paused||videoRef.current.ended){
+        clearInterval(progressInterval);
+        return;
+      }
+      setRecordProgress(Math.min(100,Math.round((videoRef.current.currentTime/duration)*100)));
+    },200);
+
+    // Stop recording when video ends
+    const onEnded=()=>{
+      clearInterval(progressInterval);
+      // Small delay to ensure last frames are captured
+      setTimeout(()=>{
+        if(recorder.state==="recording") recorder.stop();
+        v.removeEventListener("ended",onEnded);
+        v.loop=true; // restore loop
+        setIsPlaying(false);
+      },300);
+    };
+    v.loop=false; // disable loop so it ends
+    v.addEventListener("ended",onEnded);
+
+    // Start recording, then play
+    recorder.start(100); // collect data every 100ms
+    setIsRecording(true);
+    setRecordProgress(0);
+    v.play();
+    setIsPlaying(true);
+    if(animFrameRef.current) cancelAnimationFrame(animFrameRef.current);
+    animFrameRef.current=requestAnimationFrame(processVideoFrame);
+  };
+
+  const stopVideoExport=()=>{
+    const recorder=mediaRecorderRef.current;
+    const v=videoRef.current;
+    if(recorder&&recorder.state==="recording"){
+      recorder.stop();
+    }
+    if(v){v.pause();v.loop=true;}
+    setIsPlaying(false);
+  };
+
+  const handleExport=()=>{
+    if(mediaType==="video"){
+      if(isRecording) stopVideoExport();
+      else startVideoExport();
+    } else {
+      downloadImage();
+    }
   };
 
   const tabs=[
@@ -719,6 +812,7 @@ export default function DitherToneApp(){
     <div style={{display:"flex",flexDirection:"column",height:"100vh",width:"100%",
       background:"#0a0a0a",color:"#e0e0e0",fontFamily:F,overflow:"hidden"}}>
       <link href="https://fonts.googleapis.com/css2?family=IBM+Plex+Mono:wght@300;400;500;600;700&display=swap" rel="stylesheet"/>
+      <style>{`@keyframes pulse{0%,100%{opacity:1}50%{opacity:0.6}}`}</style>
 
       {/* HEADER */}
       <div style={{display:"flex",alignItems:"center",justifyContent:"space-between",
@@ -737,10 +831,13 @@ export default function DitherToneApp(){
             background:"#ff3e3e",color:"#000",border:"none",padding:"5px 14px",
             fontSize:9,fontFamily:F,fontWeight:700,cursor:"pointer",letterSpacing:2,borderRadius:3
           }}>UPLOAD</button>
-          {(image||videoSrc)&&<button onClick={download} style={{
-            background:"transparent",color:"#666",border:"1px solid #282828",padding:"5px 14px",
-            fontSize:9,fontFamily:F,fontWeight:500,cursor:"pointer",letterSpacing:2,borderRadius:3
-          }}>EXPORT</button>}
+          {(image||videoSrc)&&<button onClick={handleExport} style={{
+            background:isRecording?"#ff3e3e":"transparent",
+            color:isRecording?"#000":"#666",
+            border:isRecording?"none":"1px solid #282828",padding:"5px 14px",
+            fontSize:9,fontFamily:F,fontWeight:isRecording?700:500,cursor:"pointer",letterSpacing:2,borderRadius:3,
+            animation:isRecording?"pulse 1s infinite":""
+          }}>{isRecording?`⏺ REC ${recordProgress}%`:mediaType==="video"?"EXPORT VIDEO":"EXPORT PNG"}</button>}
         </div>
         <input ref={fileInputRef} type="file" accept="image/*,video/*" onChange={handleFile} style={{display:"none"}}/>
       </div>
@@ -904,12 +1001,22 @@ export default function DitherToneApp(){
               {processing&&<div style={{position:"absolute",top:10,right:10,
                 background:"#ff3e3e",color:"#000",fontSize:8,
                 padding:"3px 10px",borderRadius:3,fontWeight:700,letterSpacing:1.5}}>PROCESSING</div>}
-              {videoSrc&&<button onClick={handleVideoPlay} style={{
+              {isRecording&&<div style={{position:"absolute",top:10,left:10,
+                display:"flex",alignItems:"center",gap:6,
+                background:"#000c",backdropFilter:"blur(8px)",
+                padding:"6px 12px",borderRadius:4,border:"1px solid #ff3e3e55"}}>
+                <div style={{width:8,height:8,borderRadius:"50%",background:"#ff3e3e",animation:"pulse 0.8s infinite"}}/>
+                <span style={{fontSize:9,fontWeight:700,letterSpacing:1.5,color:"#ff3e3e"}}>REC {recordProgress}%</span>
+                <div style={{width:60,height:3,background:"#222",borderRadius:2,overflow:"hidden",marginLeft:4}}>
+                  <div style={{width:`${recordProgress}%`,height:"100%",background:"#ff3e3e",borderRadius:2,transition:"width 0.2s"}}/>
+                </div>
+              </div>}
+              {videoSrc&&<button onClick={isRecording?stopVideoExport:handleVideoPlay} style={{
                 position:"absolute",bottom:16,left:"50%",transform:"translateX(-50%)",
-                background:"#ff3e3eDD",color:"#000",border:"none",
+                background:isRecording?"#ff3e3eDD":"#ff3e3eDD",color:"#000",border:"none",
                 padding:"8px 28px",fontSize:10,fontFamily:F,
                 fontWeight:700,cursor:"pointer",borderRadius:4,letterSpacing:2
-              }}>{isPlaying?"PAUSE":"PLAY"}</button>}
+              }}>{isRecording?"⏹ STOP REC":isPlaying?"PAUSE":"PLAY"}</button>}
             </div>
           )}
         </div>
