@@ -612,6 +612,11 @@ export default function DitherToneApp(){
   const [expandedCat,setExpandedCat]=useState("ERROR DIFFUSION");
   const [isRecording,setIsRecording]=useState(false);
   const [recordProgress,setRecordProgress]=useState(0);
+  const [zoom,setZoom]=useState(1);
+  const [panOffset,setPanOffset]=useState({x:0,y:0});
+  const isPanningRef=useRef(false);
+  const panStartRef=useRef({x:0,y:0});
+  const panOffsetStartRef=useRef({x:0,y:0});
 
   const canvasRef=useRef(null);
   const origCanvasRef=useRef(null);
@@ -944,9 +949,9 @@ export default function DitherToneApp(){
 
             {activeTab==="scale"&&<>
               <div style={{fontSize:8,color:"#444",letterSpacing:2,marginBottom:12,fontWeight:700}}>DPI SCALE</div>
-              <Slider label="DPI" value={dpiScale} onChange={setDpiScale} min={18} max={300} unit=" DPI"/>
+              <Slider label="DPI" value={dpiScale} onChange={setDpiScale} min={4} max={300} unit=" DPI"/>
               <div style={{display:"flex",gap:4,flexWrap:"wrap",marginTop:12}}>
-                {[36,42,72,110,150,200,300].map(d=>(
+                {[4,8,12,18,36,42,72,110,150,200,300].map(d=>(
                   <button key={d} onClick={()=>setDpiScale(d)} style={{
                     background:dpiScale===d?"#ff3e3e":"#161616",
                     color:dpiScale===d?"#000":"#555",
@@ -965,8 +970,34 @@ export default function DitherToneApp(){
         </div>
 
         {/* CANVAS */}
-        <div style={{flex:1,display:"flex",alignItems:"center",justifyContent:"center",
-          overflow:"auto",position:"relative",
+        <div
+          ref={el=>{
+            if(el&&!el.__wheelAttached){
+              el.addEventListener("wheel",(e)=>{
+                e.preventDefault();
+                const factor=e.deltaY>0?0.9:1.1;
+                setZoom(z=>Math.max(0.05,Math.min(30,z*factor)));
+              },{passive:false});
+              el.__wheelAttached=true;
+            }
+          }}
+          onMouseDown={(e)=>{
+            if(e.button!==0||!image&&!videoSrc)return;
+            isPanningRef.current=true;
+            panStartRef.current={x:e.clientX,y:e.clientY};
+            panOffsetStartRef.current={...panOffset};
+            e.currentTarget.style.cursor="grabbing";
+          }}
+          onMouseMove={(e)=>{
+            if(!isPanningRef.current)return;
+            const dx=e.clientX-panStartRef.current.x;
+            const dy=e.clientY-panStartRef.current.y;
+            setPanOffset({x:panOffsetStartRef.current.x+dx,y:panOffsetStartRef.current.y+dy});
+          }}
+          onMouseUp={(e)=>{isPanningRef.current=false;if(image||videoSrc)e.currentTarget.style.cursor="grab";}}
+          onMouseLeave={(e)=>{isPanningRef.current=false;if(image||videoSrc)e.currentTarget.style.cursor="grab";}}
+          style={{flex:1,display:"flex",alignItems:"center",justifyContent:"center",
+          overflow:"hidden",position:"relative",cursor:image||videoSrc?"grab":"default",
           background:"repeating-conic-gradient(#0f0f0f 0% 25%,#0c0c0c 0% 50%) 0 0/20px 20px"}}>
           <canvas ref={origCanvasRef} style={{display:"none"}}/>
           {!image&&!videoSrc?(
@@ -985,7 +1016,11 @@ export default function DitherToneApp(){
                 padding:"6px 20px",borderRadius:4,fontSize:9,fontWeight:700,letterSpacing:2}}>BROWSE FILES</div>
             </div>
           ):(
-            <div style={{position:"relative"}}>
+            <div style={{
+              transform:`translate(${panOffset.x}px,${panOffset.y}px) scale(${zoom})`,
+              transformOrigin:"center center",
+              willChange:"transform"
+            }}>
               {videoSrc&&<video ref={videoRef} src={videoSrc} style={{display:"none"}} loop muted playsInline
                 onLoadedData={()=>{
                   const v=videoRef.current;if(!v)return;
@@ -995,30 +1030,65 @@ export default function DitherToneApp(){
                   processImage();
                 }}/>}
               <canvas ref={canvasRef} style={{
-                maxWidth:"100%",maxHeight:"calc(100vh - 70px)",
-                imageRendering:dpiScale<72?"pixelated":"auto"
+                maxWidth:zoom<=1?`${Math.round(100/zoom)}%`:"none",
+                maxHeight:zoom<=1?`calc((100vh - 70px) / ${zoom})`:"none",
+                imageRendering:dpiScale<72?"pixelated":"auto",
+                display:"block"
               }}/>
-              {processing&&<div style={{position:"absolute",top:10,right:10,
-                background:"#ff3e3e",color:"#000",fontSize:8,
-                padding:"3px 10px",borderRadius:3,fontWeight:700,letterSpacing:1.5}}>PROCESSING</div>}
-              {isRecording&&<div style={{position:"absolute",top:10,left:10,
-                display:"flex",alignItems:"center",gap:6,
-                background:"#000c",backdropFilter:"blur(8px)",
-                padding:"6px 12px",borderRadius:4,border:"1px solid #ff3e3e55"}}>
-                <div style={{width:8,height:8,borderRadius:"50%",background:"#ff3e3e",animation:"pulse 0.8s infinite"}}/>
-                <span style={{fontSize:9,fontWeight:700,letterSpacing:1.5,color:"#ff3e3e"}}>REC {recordProgress}%</span>
-                <div style={{width:60,height:3,background:"#222",borderRadius:2,overflow:"hidden",marginLeft:4}}>
-                  <div style={{width:`${recordProgress}%`,height:"100%",background:"#ff3e3e",borderRadius:2,transition:"width 0.2s"}}/>
-                </div>
-              </div>}
-              {videoSrc&&<button onClick={isRecording?stopVideoExport:handleVideoPlay} style={{
-                position:"absolute",bottom:16,left:"50%",transform:"translateX(-50%)",
-                background:isRecording?"#ff3e3eDD":"#ff3e3eDD",color:"#000",border:"none",
-                padding:"8px 28px",fontSize:10,fontFamily:F,
-                fontWeight:700,cursor:"pointer",borderRadius:4,letterSpacing:2
-              }}>{isRecording?"⏹ STOP REC":isPlaying?"PAUSE":"PLAY"}</button>}
             </div>
           )}
+
+          {/* Overlays (outside zoom transform) */}
+          {(image||videoSrc)&&<>
+            {processing&&<div style={{position:"absolute",top:10,right:10,zIndex:10,
+              background:"#ff3e3e",color:"#000",fontSize:8,
+              padding:"3px 10px",borderRadius:3,fontWeight:700,letterSpacing:1.5}}>PROCESSING</div>}
+            {isRecording&&<div style={{position:"absolute",top:10,left:10,zIndex:10,
+              display:"flex",alignItems:"center",gap:6,
+              background:"#000c",backdropFilter:"blur(8px)",
+              padding:"6px 12px",borderRadius:4,border:"1px solid #ff3e3e55"}}>
+              <div style={{width:8,height:8,borderRadius:"50%",background:"#ff3e3e",animation:"pulse 0.8s infinite"}}/>
+              <span style={{fontSize:9,fontWeight:700,letterSpacing:1.5,color:"#ff3e3e"}}>REC {recordProgress}%</span>
+              <div style={{width:60,height:3,background:"#222",borderRadius:2,overflow:"hidden",marginLeft:4}}>
+                <div style={{width:`${recordProgress}%`,height:"100%",background:"#ff3e3e",borderRadius:2,transition:"width 0.2s"}}/>
+              </div>
+            </div>}
+            {videoSrc&&<button onClick={isRecording?stopVideoExport:handleVideoPlay} style={{
+              position:"absolute",bottom:16,left:"50%",transform:"translateX(-50%)",zIndex:10,
+              background:"#ff3e3eDD",color:"#000",border:"none",
+              padding:"8px 28px",fontSize:10,fontFamily:F,
+              fontWeight:700,cursor:"pointer",borderRadius:4,letterSpacing:2
+            }}>{isRecording?"⏹ STOP REC":isPlaying?"PAUSE":"PLAY"}</button>}
+
+            {/* ZOOM CONTROLS */}
+            <div style={{position:"absolute",bottom:videoSrc?58:16,right:16,zIndex:10,
+              display:"flex",flexDirection:"column",gap:3,alignItems:"center"}}>
+              <button onClick={()=>setZoom(z=>Math.min(30,z*1.5))} style={{
+                width:28,height:28,background:"#111d",backdropFilter:"blur(8px)",
+                border:"1px solid #282828",borderRadius:4,color:"#888",fontSize:15,
+                cursor:"pointer",display:"flex",alignItems:"center",justifyContent:"center",
+                fontFamily:F,lineHeight:1
+              }}>+</button>
+              <div onClick={()=>{setZoom(1);setPanOffset({x:0,y:0});}} style={{
+                fontSize:8,color:"#666",fontFamily:F,fontWeight:600,letterSpacing:0.5,
+                background:"#111d",backdropFilter:"blur(8px)",padding:"3px 6px",borderRadius:3,
+                border:"1px solid #282828",cursor:"pointer",whiteSpace:"nowrap",textAlign:"center",
+                minWidth:38
+              }}>{Math.round(zoom*100)}%</div>
+              <button onClick={()=>setZoom(z=>Math.max(0.05,z/1.5))} style={{
+                width:28,height:28,background:"#111d",backdropFilter:"blur(8px)",
+                border:"1px solid #282828",borderRadius:4,color:"#888",fontSize:15,
+                cursor:"pointer",display:"flex",alignItems:"center",justifyContent:"center",
+                fontFamily:F,lineHeight:1
+              }}>−</button>
+              <button onClick={()=>{setZoom(1);setPanOffset({x:0,y:0});}} title="Reset view" style={{
+                width:28,height:28,background:"#111d",backdropFilter:"blur(8px)",
+                border:"1px solid #282828",borderRadius:4,color:"#555",fontSize:8,
+                cursor:"pointer",display:"flex",alignItems:"center",justifyContent:"center",
+                fontFamily:F,fontWeight:700,letterSpacing:0.5
+              }}>FIT</button>
+            </div>
+          </>}
         </div>
       </div>
 
@@ -1031,7 +1101,7 @@ export default function DitherToneApp(){
           <span style={{color:"#ff3e3e55"}}> · MODE</span> {colorMode}
           <span style={{color:"#ff3e3e55"}}> · PAL</span> {palette}
         </span>
-        <span>{dpiScale} DPI <span style={{color:"#ff3e3e55"}}>·</span> {ALL_ALGOS.length} algorithms</span>
+        <span>{dpiScale} DPI <span style={{color:"#ff3e3e55"}}>·</span> {Math.round(zoom*100)}% <span style={{color:"#ff3e3e55"}}>·</span> {ALL_ALGOS.length} algorithms</span>
       </div>
     </div>
   );
