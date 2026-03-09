@@ -618,6 +618,19 @@ export default function DitherToneApp(){
   const panStartRef=useRef({x:0,y:0});
   const panOffsetStartRef=useRef({x:0,y:0});
 
+  // ─── ANIMATION STATE ──────────────────────────────────────────
+  const [animType,setAnimType]=useState("None");
+  const [animSpeed,setAnimSpeed]=useState(50);
+  const [animIntensity,setAnimIntensity]=useState(50);
+  const [animPlaying,setAnimPlaying]=useState(false);
+  const [animDuration,setAnimDuration]=useState(3);
+  const [animExporting,setAnimExporting]=useState(false);
+  const [animExportProgress,setAnimExportProgress]=useState(0);
+  const animFrameIdRef=useRef(null);
+  const animStartTimeRef=useRef(0);
+  const animRecorderRef=useRef(null);
+  const animChunksRef=useRef([]);
+
   const canvasRef=useRef(null);
   const origCanvasRef=useRef(null);
   const videoRef=useRef(null);
@@ -625,6 +638,247 @@ export default function DitherToneApp(){
   const fileInputRef=useRef(null);
   const mediaRecorderRef=useRef(null);
   const recordedChunksRef=useRef([]);
+
+  // ═══════════════════════════════════════════════════════════════
+  // ANIMATION DEFINITIONS
+  // ═══════════════════════════════════════════════════════════════
+  const ANIM_TYPES = {
+    "None": null,
+    "Breathe": {desc:"DPI pulses slowly in and out",
+      apply:(t,spd,int,opts)=>{
+        const cycle=Math.sin(t*spd*0.04)*0.5+0.5;
+        const range=int*0.01*opts.dpiScale*0.8;
+        return {...opts, dpiScale:Math.max(4,opts.dpiScale-range+range*2*cycle)};
+      }},
+    "Glitch": {desc:"Random offsets, noise bursts, hard cuts",
+      apply:(t,spd,int,opts)=>{
+        const rate=spd*0.05;
+        const burst=Math.random()<rate*0.15;
+        const n=burst? int*1.5 : opts.noise;
+        const b=burst? (Math.random()-0.5)*int*1.2 : opts.brightness;
+        const c=burst? opts.contrast+(Math.random()-0.5)*int*0.8 : opts.contrast;
+        return {...opts, noise:n, brightness:b, contrast:c, _glitchShift:burst?Math.floor((Math.random()-0.5)*int*0.4):0};
+      }},
+    "Scan": {desc:"Luminance scanline sweeps vertically",
+      apply:(t,spd,int,opts)=>{
+        const pos=(t*spd*0.03)%1;
+        return {...opts, _scanPos:pos, _scanInt:int};
+      }},
+    "Flicker": {desc:"Random threshold jitter per frame",
+      apply:(t,spd,int,opts)=>{
+        const jitter=(Math.random()-0.5)*int*0.8;
+        const noiseJitter=Math.random()*int*0.5;
+        return {...opts, brightness:opts.brightness+jitter, noise:opts.noise+noiseJitter};
+      }},
+    "Wave": {desc:"Sinusoidal DPI distortion across rows",
+      apply:(t,spd,int,opts)=>{
+        return {...opts, _waveTime:t*spd*0.04, _waveInt:int};
+      }},
+    "Drift": {desc:"Halftone angle slowly rotates",
+      apply:(t,spd,int,opts)=>{
+        const angle=(t*spd*0.5)%360;
+        return {...opts, halftoneAngle:angle};
+      }},
+    "Strobe": {desc:"Alternates brightness sharply",
+      apply:(t,spd,int,opts)=>{
+        const on=Math.sin(t*spd*0.1)>0;
+        const shift=on?int*0.6:-int*0.6;
+        return {...opts, brightness:opts.brightness+shift};
+      }},
+    "RGB Split": {desc:"Color channels shift horizontally",
+      apply:(t,spd,int,opts)=>{
+        const shift=Math.sin(t*spd*0.04)*int*0.15;
+        return {...opts, _rgbSplit:shift};
+      }},
+    "Noise Pulse": {desc:"Noise amount oscillates rhythmically",
+      apply:(t,spd,int,opts)=>{
+        const pulse=Math.abs(Math.sin(t*spd*0.06));
+        return {...opts, noise:pulse*int*1.5};
+      }},
+    "Pixelate Pulse": {desc:"DPI drops low then snaps back",
+      apply:(t,spd,int,opts)=>{
+        const raw=(t*spd*0.03)%1;
+        const curve=raw<0.2? 1-raw*5 : (raw-0.2)/0.8;
+        const dpi=opts.dpiScale*(0.15+0.85*curve);
+        return {...opts, dpiScale:Math.max(4,dpi)};
+      }},
+  };
+
+  // Render a single animation frame (image on static source)
+  const renderAnimFrame=useCallback((t)=>{
+    if(!origCanvasRef.current||!canvasRef.current) return;
+    const orig=origCanvasRef.current;
+    const ctx=orig.getContext("2d",{willReadFrequently:true});
+
+    const baseOpts={algorithm,colorMode,palette,dpiScale,brightness,contrast,
+      blur:blurAmt,sharpenAmt,noise,halftoneAngle};
+
+    const animDef=ANIM_TYPES[animType];
+    const spd=animSpeed, intens=animIntensity;
+    const opts=animDef?animDef.apply(t,spd,intens,baseOpts):baseOpts;
+
+    // Handle special effects that need pixel manipulation
+    let imgData=ctx.getImageData(0,0,orig.width,orig.height);
+    const w=orig.width, h=orig.height, px=imgData.data;
+
+    // RGB Split: shift channels on the source before dithering
+    if(opts._rgbSplit && Math.abs(opts._rgbSplit)>0.5){
+      const shift=Math.round(opts._rgbSplit);
+      const copy=new Uint8ClampedArray(px);
+      for(let y=0;y<h;y++) for(let x=0;x<w;x++){
+        const idx=(y*w+x)*4;
+        const srcR=Math.min(w-1,Math.max(0,x+shift));
+        const srcB=Math.min(w-1,Math.max(0,x-shift));
+        px[idx]=copy[(y*w+srcR)*4];
+        px[idx+2]=copy[(y*w+srcB)*4+2];
+      }
+    }
+
+    // Glitch horizontal shift
+    if(opts._glitchShift && opts._glitchShift!==0){
+      const copy=new Uint8ClampedArray(px);
+      const blockH=Math.max(2,Math.floor(h*0.05));
+      const startY=Math.floor(Math.random()*(h-blockH));
+      for(let y=startY;y<startY+blockH&&y<h;y++){
+        const shift=opts._glitchShift;
+        for(let x=0;x<w;x++){
+          const srcX=Math.min(w-1,Math.max(0,x+shift));
+          const dst=(y*w+x)*4, src=(y*w+srcX)*4;
+          px[dst]=copy[src]; px[dst+1]=copy[src+1]; px[dst+2]=copy[src+2];
+        }
+      }
+    }
+
+    // Build modified imageData for dithering
+    const modData=new ImageData(new Uint8ClampedArray(px),w,h);
+    const result=ditherImage(modData,{...opts,_glitchShift:undefined,_rgbSplit:undefined,_scanPos:undefined,_scanInt:undefined,_waveTime:undefined,_waveInt:undefined});
+    const rpx=result.data;
+
+    // Scanline post-effect
+    if(opts._scanPos!==undefined){
+      const scanY=Math.floor(opts._scanPos*h);
+      const thick=Math.max(4,Math.floor(h*0.04));
+      const intensity=opts._scanInt/100;
+      for(let y=Math.max(0,scanY-thick);y<Math.min(h,scanY+thick);y++){
+        const dist=Math.abs(y-scanY)/thick;
+        const boost=(1-dist)*intensity*180;
+        for(let x=0;x<w;x++){
+          const idx=(y*w+x)*4;
+          rpx[idx]=Math.min(255,rpx[idx]+boost);
+          rpx[idx+1]=Math.min(255,rpx[idx+1]+boost);
+          rpx[idx+2]=Math.min(255,rpx[idx+2]+boost);
+        }
+      }
+    }
+
+    // Wave post-effect: apply per-row DPI variation is expensive,
+    // instead apply brightness wave for visible effect
+    if(opts._waveTime!==undefined){
+      const wt=opts._waveTime, wi=opts._waveInt/100;
+      for(let y=0;y<h;y++){
+        const wave=Math.sin(y*0.05+wt)*wi*60;
+        for(let x=0;x<w;x++){
+          const idx=(y*w+x)*4;
+          rpx[idx]=Math.min(255,Math.max(0,rpx[idx]+wave));
+          rpx[idx+1]=Math.min(255,Math.max(0,rpx[idx+1]+wave));
+          rpx[idx+2]=Math.min(255,Math.max(0,rpx[idx+2]+wave));
+        }
+      }
+    }
+
+    const out=canvasRef.current;
+    out.width=w; out.height=h;
+    out.getContext("2d").putImageData(result,0,0);
+  },[algorithm,colorMode,palette,dpiScale,brightness,contrast,blurAmt,sharpenAmt,noise,halftoneAngle,animType,animSpeed,animIntensity]);
+
+  // Animation preview loop
+  const animLoop=useCallback((timestamp)=>{
+    if(!animStartTimeRef.current) animStartTimeRef.current=timestamp;
+    const t=(timestamp-animStartTimeRef.current)/1000;
+    renderAnimFrame(t);
+    animFrameIdRef.current=requestAnimationFrame(animLoop);
+  },[renderAnimFrame]);
+
+  const startAnimPreview=useCallback(()=>{
+    if(animType==="None"||(!image&&!videoSrc))return;
+    animStartTimeRef.current=0;
+    setAnimPlaying(true);
+    animFrameIdRef.current=requestAnimationFrame(animLoop);
+  },[animType,image,videoSrc,animLoop]);
+
+  const stopAnimPreview=useCallback(()=>{
+    if(animFrameIdRef.current) cancelAnimationFrame(animFrameIdRef.current);
+    animFrameIdRef.current=null;
+    setAnimPlaying(false);
+    // Re-render static
+    if(image) processImage();
+  },[image]);
+
+  // Toggle animation preview
+  const toggleAnimPreview=()=>{
+    if(animPlaying) stopAnimPreview();
+    else startAnimPreview();
+  };
+
+  // Stop animation when type changes to None
+  useEffect(()=>{
+    if(animType==="None"&&animPlaying) stopAnimPreview();
+  },[animType]);
+
+  // ─── ANIMATION EXPORT ─────────────────────────────────────────
+  const startAnimExport=useCallback(()=>{
+    const c=canvasRef.current;
+    if(!c||animType==="None") return;
+    animChunksRef.current=[];
+    const mimeTypes=["video/webm;codecs=vp9","video/webm;codecs=vp8","video/webm"];
+    let mimeType=mimeTypes.find(t=>MediaRecorder.isTypeSupported(t))||"video/webm";
+    const stream=c.captureStream(30);
+    const recorder=new MediaRecorder(stream,{mimeType,videoBitsPerSecond:8000000});
+    animRecorderRef.current=recorder;
+    recorder.ondataavailable=(e)=>{if(e.data&&e.data.size>0)animChunksRef.current.push(e.data);};
+    recorder.onstop=()=>{
+      const blob=new Blob(animChunksRef.current,{type:mimeType});
+      const url=URL.createObjectURL(blob);
+      const link=document.createElement("a");
+      link.download=`dithertone-${animType.toLowerCase().replace(/\s+/g,"-")}-anim.webm`;
+      link.href=url; link.click();
+      URL.revokeObjectURL(url);
+      setAnimExporting(false);
+      setAnimExportProgress(0);
+    };
+
+    const dur=animDuration;
+    const startT=performance.now();
+
+    const exportLoop=(timestamp)=>{
+      const elapsed=(timestamp-startT)/1000;
+      const progress=Math.min(100,Math.round((elapsed/dur)*100));
+      setAnimExportProgress(progress);
+      renderAnimFrame(elapsed);
+      if(elapsed<dur){
+        animFrameIdRef.current=requestAnimationFrame(exportLoop);
+      } else {
+        // Finish
+        setTimeout(()=>{
+          if(recorder.state==="recording") recorder.stop();
+        },200);
+        animFrameIdRef.current=null;
+      }
+    };
+
+    recorder.start(100);
+    setAnimExporting(true);
+    setAnimExportProgress(0);
+    animFrameIdRef.current=requestAnimationFrame(exportLoop);
+  },[animType,animDuration,renderAnimFrame]);
+
+  const stopAnimExport=useCallback(()=>{
+    if(animFrameIdRef.current) cancelAnimationFrame(animFrameIdRef.current);
+    animFrameIdRef.current=null;
+    const rec=animRecorderRef.current;
+    if(rec&&rec.state==="recording") rec.stop();
+    setAnimExporting(false);
+  },[]);
 
   const processImage=useCallback(()=>{
     if(!origCanvasRef.current||!canvasRef.current) return;
@@ -805,10 +1059,11 @@ export default function DitherToneApp(){
   };
 
   const tabs=[
-    {id:"algo",label:"ALGORITHM",count:ALL_ALGOS.length},
+    {id:"algo",label:"ALGO",count:ALL_ALGOS.length},
     {id:"color",label:"COLOR"},
     {id:"adjust",label:"ADJUST"},
     {id:"scale",label:"SCALE"},
+    {id:"anim",label:"ANIM"},
   ];
 
   const catForAlgo=Object.entries(ALGO_CATEGORIES).find(([,algos])=>algos.includes(algorithm));
@@ -841,8 +1096,8 @@ export default function DitherToneApp(){
             color:isRecording?"#000":"#666",
             border:isRecording?"none":"1px solid #282828",padding:"5px 14px",
             fontSize:9,fontFamily:F,fontWeight:isRecording?700:500,cursor:"pointer",letterSpacing:2,borderRadius:3,
-            animation:isRecording?"pulse 1s infinite":""
-          }}>{isRecording?`⏺ REC ${recordProgress}%`:mediaType==="video"?"EXPORT VIDEO":"EXPORT PNG"}</button>}
+            animation:(isRecording||animExporting)?"pulse 1s infinite":""
+          }}>{isRecording?`⏺ REC ${recordProgress}%`:animExporting?`⏺ ANIM ${animExportProgress}%`:mediaType==="video"?"EXPORT VIDEO":"EXPORT PNG"}</button>}
         </div>
         <input ref={fileInputRef} type="file" accept="image/*,video/*" onChange={handleFile} style={{display:"none"}}/>
       </div>
@@ -966,6 +1221,72 @@ export default function DitherToneApp(){
                 Higher DPI produces finer, tighter detail.
               </div>
             </>}
+
+            {activeTab==="anim"&&<>
+              <div style={{fontSize:8,color:"#444",letterSpacing:2,marginBottom:10,fontWeight:700}}>ANIMATION TYPE</div>
+              <div style={{display:"flex",flexDirection:"column",gap:2,marginBottom:16}}>
+                {Object.entries(ANIM_TYPES).map(([name,def])=>(
+                  <button key={name} onClick={()=>setAnimType(name)} style={{
+                    background:animType===name?"#1c1c1c":"transparent",
+                    color:animType===name?"#ff3e3e":"#777",
+                    border:animType===name?"1px solid #ff3e3e22":"1px solid transparent",
+                    padding:"5px 10px",fontSize:10.5,fontFamily:F,
+                    cursor:"pointer",textAlign:"left",borderRadius:3,
+                    width:"100%",display:"block",marginBottom:0,
+                    fontWeight:animType===name?600:400
+                  }}>
+                    <div>{name}</div>
+                    {def&&<div style={{fontSize:8,color:"#444",marginTop:2,fontWeight:400}}>{def.desc}</div>}
+                  </button>
+                ))}
+              </div>
+
+              {animType!=="None"&&<>
+                <div style={{height:1,background:"#1a1a1a",margin:"8px 0 12px"}}/>
+                <div style={{fontSize:8,color:"#444",letterSpacing:2,marginBottom:12,fontWeight:700}}>PARAMETERS</div>
+                <Slider label="Speed" value={animSpeed} onChange={setAnimSpeed} min={5} max={100}/>
+                <Slider label="Intensity" value={animIntensity} onChange={setAnimIntensity} min={5} max={100}/>
+
+                <div style={{height:1,background:"#1a1a1a",margin:"8px 0 12px"}}/>
+                <div style={{fontSize:8,color:"#444",letterSpacing:2,marginBottom:12,fontWeight:700}}>PREVIEW</div>
+                <button onClick={toggleAnimPreview} disabled={!image&&!videoSrc} style={{
+                  width:"100%",background:animPlaying?"#ff3e3e":"#161616",
+                  color:animPlaying?"#000":"#aaa",
+                  border:animPlaying?"none":"1px solid #282828",
+                  padding:"8px 0",fontSize:10,fontFamily:F,fontWeight:700,
+                  cursor:"pointer",borderRadius:4,letterSpacing:2,
+                  opacity:!image&&!videoSrc?0.3:1
+                }}>{animPlaying?"⏹ STOP PREVIEW":"▶ PLAY PREVIEW"}</button>
+
+                <div style={{height:1,background:"#1a1a1a",margin:"12px 0"}}/>
+                <div style={{fontSize:8,color:"#444",letterSpacing:2,marginBottom:12,fontWeight:700}}>EXPORT ANIMATION</div>
+                <Slider label="Duration" value={animDuration} onChange={setAnimDuration} min={1} max={15} unit="s"/>
+                <div style={{display:"flex",gap:4,flexWrap:"wrap",marginBottom:10}}>
+                  {[1,2,3,5,8,10].map(d=>(
+                    <button key={d} onClick={()=>setAnimDuration(d)} style={{
+                      background:animDuration===d?"#ff3e3e":"#161616",
+                      color:animDuration===d?"#000":"#555",
+                      border:animDuration===d?"none":"1px solid #222",
+                      padding:"3px 8px",fontSize:9,fontFamily:F,
+                      cursor:"pointer",borderRadius:3,fontWeight:600
+                    }}>{d}s</button>
+                  ))}
+                </div>
+                <button onClick={animExporting?stopAnimExport:startAnimExport}
+                  disabled={!image&&!videoSrc} style={{
+                  width:"100%",
+                  background:animExporting?"#ff3e3e":"#222",
+                  color:animExporting?"#000":"#aaa",
+                  border:"none",padding:"8px 0",fontSize:10,fontFamily:F,fontWeight:700,
+                  cursor:"pointer",borderRadius:4,letterSpacing:2,
+                  opacity:!image&&!videoSrc?0.3:1,
+                  animation:animExporting?"pulse 1s infinite":""
+                }}>{animExporting?`⏺ RECORDING ${animExportProgress}%`:"EXPORT AS WEBM"}</button>
+                {animExporting&&<div style={{marginTop:6,height:3,background:"#1a1a1a",borderRadius:2,overflow:"hidden"}}>
+                  <div style={{width:`${animExportProgress}%`,height:"100%",background:"#ff3e3e",borderRadius:2,transition:"width 0.3s"}}/>
+                </div>}
+              </>}
+            </>}
           </div>
         </div>
 
@@ -1053,6 +1374,23 @@ export default function DitherToneApp(){
                 <div style={{width:`${recordProgress}%`,height:"100%",background:"#ff3e3e",borderRadius:2,transition:"width 0.2s"}}/>
               </div>
             </div>}
+            {(animPlaying&&!animExporting)&&<div style={{position:"absolute",top:10,left:10,zIndex:10,
+              display:"flex",alignItems:"center",gap:6,
+              background:"#000c",backdropFilter:"blur(8px)",
+              padding:"6px 12px",borderRadius:4,border:"1px solid #3e8fff55"}}>
+              <div style={{width:8,height:8,borderRadius:"50%",background:"#3e8fff",animation:"pulse 0.8s infinite"}}/>
+              <span style={{fontSize:9,fontWeight:700,letterSpacing:1.5,color:"#3e8fff"}}>{animType.toUpperCase()}</span>
+            </div>}
+            {animExporting&&<div style={{position:"absolute",top:10,left:10,zIndex:10,
+              display:"flex",alignItems:"center",gap:6,
+              background:"#000c",backdropFilter:"blur(8px)",
+              padding:"6px 12px",borderRadius:4,border:"1px solid #ff3e3e55"}}>
+              <div style={{width:8,height:8,borderRadius:"50%",background:"#ff3e3e",animation:"pulse 0.8s infinite"}}/>
+              <span style={{fontSize:9,fontWeight:700,letterSpacing:1.5,color:"#ff3e3e"}}>EXPORT {animExportProgress}%</span>
+              <div style={{width:60,height:3,background:"#222",borderRadius:2,overflow:"hidden",marginLeft:4}}>
+                <div style={{width:`${animExportProgress}%`,height:"100%",background:"#ff3e3e",borderRadius:2,transition:"width 0.2s"}}/>
+              </div>
+            </div>}
             {videoSrc&&<button onClick={isRecording?stopVideoExport:handleVideoPlay} style={{
               position:"absolute",bottom:16,left:"50%",transform:"translateX(-50%)",zIndex:10,
               background:"#ff3e3eDD",color:"#000",border:"none",
@@ -1100,6 +1438,7 @@ export default function DitherToneApp(){
           <span style={{color:"#ff3e3e55"}}>ALG</span> {algorithm}
           <span style={{color:"#ff3e3e55"}}> · MODE</span> {colorMode}
           <span style={{color:"#ff3e3e55"}}> · PAL</span> {palette}
+          {animType!=="None"&&<><span style={{color:"#3e8fff55"}}> · ANIM</span> {animType}</>}
         </span>
         <span>{dpiScale} DPI <span style={{color:"#ff3e3e55"}}>·</span> {Math.round(zoom*100)}% <span style={{color:"#ff3e3e55"}}>·</span> {ALL_ALGOS.length} algorithms</span>
       </div>
