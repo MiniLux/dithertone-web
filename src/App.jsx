@@ -626,6 +626,12 @@ export default function DitherToneApp(){
   const [animDuration,setAnimDuration]=useState(3);
   const [animExporting,setAnimExporting]=useState(false);
   const [animExportProgress,setAnimExportProgress]=useState(0);
+  const [animWaveform,setAnimWaveform]=useState("sine");
+  const [animLoopMode,setAnimLoopMode]=useState("loop");
+  const [animEasing,setAnimEasing]=useState("linear");
+  const [animDirection,setAnimDirection]=useState("down");
+  const [animParam1,setAnimParam1]=useState(50);
+  const [animParam2,setAnimParam2]=useState(50);
   const animFrameIdRef=useRef(null);
   const animStartTimeRef=useRef(0);
   const animRecorderRef=useRef(null);
@@ -640,71 +646,219 @@ export default function DitherToneApp(){
   const recordedChunksRef=useRef([]);
 
   // ═══════════════════════════════════════════════════════════════
-  // ANIMATION DEFINITIONS
+  // WAVEFORM + EASING HELPERS
   // ═══════════════════════════════════════════════════════════════
-  const ANIM_TYPES = {
-    "None": null,
-    "Breathe": {desc:"DPI pulses slowly in and out",
-      apply:(t,spd,int,opts)=>{
-        const cycle=Math.sin(t*spd*0.04)*0.5+0.5;
-        const range=int*0.01*opts.dpiScale*0.8;
-        return {...opts, dpiScale:Math.max(4,opts.dpiScale-range+range*2*cycle)};
-      }},
-    "Glitch": {desc:"Random offsets, noise bursts, hard cuts",
-      apply:(t,spd,int,opts)=>{
-        const rate=spd*0.05;
-        const burst=Math.random()<rate*0.15;
-        const n=burst? int*1.5 : opts.noise;
-        const b=burst? (Math.random()-0.5)*int*1.2 : opts.brightness;
-        const c=burst? opts.contrast+(Math.random()-0.5)*int*0.8 : opts.contrast;
-        return {...opts, noise:n, brightness:b, contrast:c, _glitchShift:burst?Math.floor((Math.random()-0.5)*int*0.4):0};
-      }},
-    "Scan": {desc:"Luminance scanline sweeps vertically",
-      apply:(t,spd,int,opts)=>{
-        const pos=(t*spd*0.03)%1;
-        return {...opts, _scanPos:pos, _scanInt:int};
-      }},
-    "Flicker": {desc:"Random threshold jitter per frame",
-      apply:(t,spd,int,opts)=>{
-        const jitter=(Math.random()-0.5)*int*0.8;
-        const noiseJitter=Math.random()*int*0.5;
-        return {...opts, brightness:opts.brightness+jitter, noise:opts.noise+noiseJitter};
-      }},
-    "Wave": {desc:"Sinusoidal DPI distortion across rows",
-      apply:(t,spd,int,opts)=>{
-        return {...opts, _waveTime:t*spd*0.04, _waveInt:int};
-      }},
-    "Drift": {desc:"Halftone angle slowly rotates",
-      apply:(t,spd,int,opts)=>{
-        const angle=(t*spd*0.5)%360;
-        return {...opts, halftoneAngle:angle};
-      }},
-    "Strobe": {desc:"Alternates brightness sharply",
-      apply:(t,spd,int,opts)=>{
-        const on=Math.sin(t*spd*0.1)>0;
-        const shift=on?int*0.6:-int*0.6;
-        return {...opts, brightness:opts.brightness+shift};
-      }},
-    "RGB Split": {desc:"Color channels shift horizontally",
-      apply:(t,spd,int,opts)=>{
-        const shift=Math.sin(t*spd*0.04)*int*0.15;
-        return {...opts, _rgbSplit:shift};
-      }},
-    "Noise Pulse": {desc:"Noise amount oscillates rhythmically",
-      apply:(t,spd,int,opts)=>{
-        const pulse=Math.abs(Math.sin(t*spd*0.06));
-        return {...opts, noise:pulse*int*1.5};
-      }},
-    "Pixelate Pulse": {desc:"DPI drops low then snaps back",
-      apply:(t,spd,int,opts)=>{
-        const raw=(t*spd*0.03)%1;
-        const curve=raw<0.2? 1-raw*5 : (raw-0.2)/0.8;
-        const dpi=opts.dpiScale*(0.15+0.85*curve);
-        return {...opts, dpiScale:Math.max(4,dpi)};
-      }},
+  const waveform=(t,type)=>{
+    const p=(t%1+1)%1;
+    if(type==="sine") return Math.sin(p*Math.PI*2)*0.5+0.5;
+    if(type==="square") return p<0.5?1:0;
+    if(type==="triangle") return p<0.5?p*2:2-p*2;
+    if(type==="sawtooth") return p;
+    return Math.sin(p*Math.PI*2)*0.5+0.5;
+  };
+  const ease=(t,type)=>{
+    const p=Math.max(0,Math.min(1,t));
+    if(type==="linear") return p;
+    if(type==="ease-in") return p*p*p;
+    if(type==="ease-out") return 1-(1-p)**3;
+    if(type==="ease-in-out") return p<0.5?4*p*p*p:1-(-2*p+2)**3/2;
+    if(type==="bounce"){const n=7.5625,d=2.75;let t2=p;if(t2<1/d)return n*t2*t2;if(t2<2/d)return n*(t2-=1.5/d)*t2+.75;if(t2<2.5/d)return n*(t2-=2.25/d)*t2+.9375;return n*(t2-=2.625/d)*t2+.984375;}
+    if(type==="elastic") return p===0?0:p===1?1:-(2**(10*p-10))*Math.sin((p*10-10.75)*(2*Math.PI)/3);
+    return p;
+  };
+  const loopTime=(t,dur,mode)=>{
+    if(mode==="one-shot") return Math.min(t,dur)/dur;
+    if(mode==="ping-pong"){const cycle=t%(dur*2);return cycle<dur?cycle/dur:2-cycle/dur;}
+    return (t%dur)/dur; // loop
   };
 
-  // Render a single animation frame (image on static source)
+  // ═══════════════════════════════════════════════════════════════
+  // ANIMATION DEFINITIONS — 22 effects
+  // ═══════════════════════════════════════════════════════════════
+  const ANIM_CATEGORIES = {
+    "RHYTHM": [
+      {name:"Breathe",desc:"DPI pulses slowly in and out",
+        params:[{id:"p1",label:"Depth",def:50},{id:"p2",label:"Smoothness",def:50}],
+        apply:(t,s,i,o,w,p1,p2)=>{
+          const cycle=waveform(t*s*0.0006,w);
+          const depth=(p1/100)*0.8;
+          const smooth=1+p2*0.02;
+          const range=i*0.01*o.dpiScale*depth;
+          const v=Math.pow(cycle,1/smooth);
+          return{...o,dpiScale:Math.max(4,o.dpiScale-range+range*2*v)};
+        }},
+      {name:"Strobe",desc:"Sharp brightness alternation",
+        params:[{id:"p1",label:"Duty Cycle",def:50},{id:"p2",label:"Brightness Shift",def:60}],
+        apply:(t,s,i,o,w,p1)=>{
+          const cycle=waveform(t*s*0.0015,w);
+          const duty=p1/100;
+          const on=cycle>duty;
+          const shift=on?i*0.6:-i*0.6;
+          return{...o,brightness:o.brightness+shift};
+        }},
+      {name:"Noise Pulse",desc:"Noise amount oscillates rhythmically",
+        params:[{id:"p1",label:"Floor",def:10},{id:"p2",label:"Peak",def:80}],
+        apply:(t,s,i,o,w,p1,p2)=>{
+          const cycle=waveform(t*s*0.001,w);
+          const floor=p1*0.01*i, peak=p2*0.01*i*1.5;
+          return{...o,noise:floor+(peak-floor)*cycle};
+        }},
+      {name:"Pixelate Pulse",desc:"DPI drops low then snaps back",
+        params:[{id:"p1",label:"Min DPI %",def:15},{id:"p2",label:"Attack",def:20}],
+        apply:(t,s,i,o,w,p1,p2)=>{
+          const raw=waveform(t*s*0.0008,w);
+          const attack=p2/100;
+          const curve=raw<attack?1-raw/attack:(raw-attack)/(1-attack);
+          const minR=p1/100;
+          const dpi=o.dpiScale*(minR+(1-minR)*curve);
+          return{...o,dpiScale:Math.max(4,dpi)};
+        }},
+      {name:"Heartbeat",desc:"Double-peak brightness spike",
+        params:[{id:"p1",label:"Gap",def:30},{id:"p2",label:"Decay",def:60}],
+        apply:(t,s,i,o,w,p1)=>{
+          const cycle=(t*s*0.001)%1;
+          const gap=p1/300;
+          const beat1=cycle<0.1?Math.sin(cycle/0.1*Math.PI):0;
+          const beat2=(cycle>0.1+gap&&cycle<0.2+gap)?Math.sin((cycle-0.1-gap)/0.1*Math.PI):0;
+          const val=Math.max(beat1,beat2);
+          return{...o,brightness:o.brightness+val*i*0.8};
+        }},
+      {name:"Contrast Pump",desc:"Contrast oscillates high and low",
+        params:[{id:"p1",label:"Range",def:60},{id:"p2",label:"Center",def:50}],
+        apply:(t,s,i,o,w,p1,p2)=>{
+          const cycle=waveform(t*s*0.0008,w);
+          const range=p1*0.01*i*1.5;
+          const center=(p2-50)*0.5;
+          return{...o,contrast:o.contrast+center+range*(cycle-0.5)*2};
+        }},
+    ],
+    "DISTORTION": [
+      {name:"Glitch",desc:"Random offsets, noise bursts, hard cuts",
+        params:[{id:"p1",label:"Chaos",def:50},{id:"p2",label:"Block Size",def:30}],
+        apply:(t,s,i,o,w,p1,p2)=>{
+          const rate=s*0.0005*p1*0.02;
+          const burst=Math.random()<rate;
+          const n=burst?i*1.5:o.noise;
+          const b=burst?(Math.random()-0.5)*i*1.2:o.brightness;
+          const c=burst?o.contrast+(Math.random()-0.5)*i*0.8:o.contrast;
+          const blockSz=2+p2*0.08;
+          return{...o,noise:n,brightness:b,contrast:c,_glitchShift:burst?Math.floor((Math.random()-0.5)*i*0.4):0,_glitchBlockSize:blockSz};
+        }},
+      {name:"RGB Split",desc:"Color channels shift horizontally",
+        params:[{id:"p1",label:"Max Shift",def:50},{id:"p2",label:"Vertical Split",def:0}],
+        apply:(t,s,i,o,w,p1)=>{
+          const shift=waveform(t*s*0.0006,w)*2-1;
+          return{...o,_rgbSplit:shift*p1*0.01*i*0.2};
+        }},
+      {name:"VHS",desc:"Scan lines + color bleed + tracking noise",
+        params:[{id:"p1",label:"Tracking",def:60},{id:"p2",label:"Color Bleed",def:40}],
+        apply:(t,s,i,o,w,p1,p2)=>{
+          const tracking=Math.random()<p1*0.005*s*0.02;
+          const bleed=p2*0.01*i*0.1;
+          const noiseBoost=tracking?i*0.8:0;
+          return{...o,noise:o.noise+noiseBoost,_rgbSplit:bleed*(Math.random()-0.5)*4,
+            _scanPos:tracking?(Math.random()):undefined,_scanInt:tracking?i*0.6:0,
+            _vhsLines:true,brightness:o.brightness+(tracking?(Math.random()-0.5)*i*0.4:0)};
+        }},
+      {name:"CRT",desc:"Barrel warp + phosphor scan lines",
+        params:[{id:"p1",label:"Warp",def:40},{id:"p2",label:"Scanline Gap",def:50}],
+        apply:(t,s,i,o,w,p1,p2)=>{
+          const flicker=(Math.random()-0.5)*i*0.1;
+          return{...o,brightness:o.brightness+flicker,_crt:true,_crtWarp:p1/100,_crtGap:Math.max(2,Math.round(p2*0.06+2))};
+        }},
+      {name:"Earthquake",desc:"Aggressive horizontal shaking",
+        params:[{id:"p1",label:"Magnitude",def:60},{id:"p2",label:"Frequency",def:50}],
+        apply:(t,s,i,o,w,p1,p2)=>{
+          const freq=p2*0.1;
+          const mag=p1*0.01*i*0.3;
+          const shakeX=Math.sin(t*s*freq*0.01)*mag*(1+Math.random()*0.3);
+          return{...o,_shakeX:Math.round(shakeX)};
+        }},
+      {name:"TV Static",desc:"Random block noise overlay",
+        params:[{id:"p1",label:"Block Size",def:40},{id:"p2",label:"Density",def:50}],
+        apply:(t,s,i,o,w,p1)=>{
+          return{...o,_tvStatic:true,_tvBlockSize:Math.max(2,Math.round(p1*0.1+2)),_tvDensity:i*0.01};
+        }},
+      {name:"Melt",desc:"Pixels drip downward over time",
+        params:[{id:"p1",label:"Drip Speed",def:50},{id:"p2",label:"Spread",def:40}],
+        apply:(t,s,i,o,w,p1)=>{
+          return{...o,_melt:true,_meltTime:t*s*p1*0.0001,_meltInt:i};
+        }},
+    ],
+    "SWEEP": [
+      {name:"Scan",desc:"Luminance scanline sweeps across image",
+        params:[{id:"p1",label:"Width",def:40},{id:"p2",label:"Softness",def:50}],
+        apply:(t,s,i,o,w,p1,dir)=>{
+          const pos=waveform(t*s*0.0005,w);
+          return{...o,_scanPos:pos,_scanInt:i,_scanWidth:p1,_scanDir:dir};
+        }},
+      {name:"Wave",desc:"Sinusoidal brightness wave across rows",
+        params:[{id:"p1",label:"Wavelength",def:50},{id:"p2",label:"Amplitude",def:50}],
+        apply:(t,s,i,o,w,p1,dir,p2B)=>{
+          return{...o,_waveTime:t*s*0.0006,_waveInt:i,_wavelen:p1,_waveAmp:p2B};
+        }},
+      {name:"Drift",desc:"Halftone angle slowly rotates",
+        params:[{id:"p1",label:"Range",def:80},{id:"p2",label:"Wobble",def:0}],
+        apply:(t,s,i,o,w,p1,dir,p2B)=>{
+          const base=t*s*0.008*p1*0.01;
+          const wobble=p2B>0?Math.sin(t*s*0.003)*p2B*0.3:0;
+          return{...o,halftoneAngle:(base+wobble)%360};
+        }},
+      {name:"Spotlight",desc:"Circular bright zone moves across image",
+        params:[{id:"p1",label:"Radius",def:40},{id:"p2",label:"Falloff",def:50}],
+        apply:(t,s,i,o,w,p1)=>{
+          const pos=waveform(t*s*0.0004,w);
+          return{...o,_spotlight:true,_spotPos:pos,_spotRadius:p1,_spotInt:i};
+        }},
+    ],
+    "COLOR": [
+      {name:"Flicker",desc:"Random threshold jitter per frame",
+        params:[{id:"p1",label:"Brightness Jitter",def:60},{id:"p2",label:"Noise Jitter",def:40}],
+        apply:(t,s,i,o,w,p1,dir,p2B)=>{
+          const bJitter=(Math.random()-0.5)*p1*0.01*i*0.8;
+          const nJitter=Math.random()*p2B*0.01*i*0.5;
+          return{...o,brightness:o.brightness+bJitter,noise:o.noise+nJitter};
+        }},
+      {name:"Invert Pulse",desc:"Colors invert and return rhythmically",
+        params:[{id:"p1",label:"Blend",def:50},{id:"p2",label:"Hold",def:30}],
+        apply:(t,s,i,o,w,p1)=>{
+          const cycle=waveform(t*s*0.0008,w);
+          const threshold=p1/100;
+          return{...o,_invertAmount:cycle>threshold?1:0};
+        }},
+      {name:"Color Cycle",desc:"Hue shifts through the spectrum",
+        params:[{id:"p1",label:"Range",def:80},{id:"p2",label:"Saturation Boost",def:30}],
+        apply:(t,s,i,o,w,p1)=>{
+          const shift=(t*s*0.01*p1*0.01)%1;
+          return{...o,_hueShift:shift*360};
+        }},
+      {name:"Film Grain",desc:"Organic animated film grain texture",
+        params:[{id:"p1",label:"Size",def:40},{id:"p2",label:"Variation",def:60}],
+        apply:(t,s,i,o,w,p1,dir,p2B)=>{
+          const grainSeed=Math.floor(t*s*0.03);
+          return{...o,_filmGrain:true,_grainSeed:grainSeed,_grainSize:p1,_grainVar:p2B,_grainInt:i};
+        }},
+      {name:"Solarize",desc:"Tone curve inverts above threshold",
+        params:[{id:"p1",label:"Threshold",def:50},{id:"p2",label:"Cycle Speed",def:50}],
+        apply:(t,s,i,o,w,p1,dir,p2B)=>{
+          const threshold=128*(p1/100)+waveform(t*s*p2B*0.00005,w)*i;
+          return{...o,_solarize:threshold};
+        }},
+      {name:"Vignette Pulse",desc:"Dark corners pulse in and out",
+        params:[{id:"p1",label:"Size",def:50},{id:"p2",label:"Darkness",def:60}],
+        apply:(t,s,i,o,w,p1)=>{
+          const cycle=waveform(t*s*0.0006,w);
+          return{...o,_vignette:true,_vigSize:p1*0.01*(0.5+cycle*0.5),_vigDark:i*0.01};
+        }},
+    ],
+  };
+
+  const ANIM_LIST=Object.entries(ANIM_CATEGORIES).flatMap(([cat,list])=>list.map(a=>({...a,cat})));
+  const getAnimDef=(name)=>ANIM_LIST.find(a=>a.name===name);
+
+  // ═══════════════════════════════════════════════════════════════
+  // RENDER ANIMATION FRAME
+  // ═══════════════════════════════════════════════════════════════
   const renderAnimFrame=useCallback((t)=>{
     if(!origCanvasRef.current||!canvasRef.current) return;
     const orig=origCanvasRef.current;
@@ -713,57 +867,150 @@ export default function DitherToneApp(){
     const baseOpts={algorithm,colorMode,palette,dpiScale,brightness,contrast,
       blur:blurAmt,sharpenAmt,noise,halftoneAngle};
 
-    const animDef=ANIM_TYPES[animType];
-    const spd=animSpeed, intens=animIntensity;
-    const opts=animDef?animDef.apply(t,spd,intens,baseOpts):baseOpts;
+    const animDef=getAnimDef(animType);
+    const w_=orig.width, h_=orig.height;
+    let opts=baseOpts;
+    if(animDef){
+      const dur=animDuration;
+      const lt=loopTime(t,dur,animLoopMode);
+      const et=ease(lt,animEasing);
+      const mappedT=et*dur;
+      opts=animDef.apply(mappedT,animSpeed,animIntensity,baseOpts,animWaveform,animParam1,animDirection,animParam2);
+    }
 
-    // Handle special effects that need pixel manipulation
-    let imgData=ctx.getImageData(0,0,orig.width,orig.height);
-    const w=orig.width, h=orig.height, px=imgData.data;
+    let imgData=ctx.getImageData(0,0,w_,h_);
+    const px=imgData.data;
 
-    // RGB Split: shift channels on the source before dithering
-    if(opts._rgbSplit && Math.abs(opts._rgbSplit)>0.5){
-      const shift=Math.round(opts._rgbSplit);
-      const copy=new Uint8ClampedArray(px);
-      for(let y=0;y<h;y++) for(let x=0;x<w;x++){
-        const idx=(y*w+x)*4;
-        const srcR=Math.min(w-1,Math.max(0,x+shift));
-        const srcB=Math.min(w-1,Math.max(0,x-shift));
-        px[idx]=copy[(y*w+srcR)*4];
-        px[idx+2]=copy[(y*w+srcB)*4+2];
+    // ─── PRE-DITHER pixel effects ────────────────────────────────
+
+    // Hue shift
+    if(opts._hueShift){
+      const shift=opts._hueShift/360;
+      for(let i=0;i<px.length;i+=4){
+        let r=px[i]/255,g=px[i+1]/255,b=px[i+2]/255;
+        const mx=Math.max(r,g,b),mn=Math.min(r,g,b),d=mx-mn;
+        let h=0,s=mx===0?0:d/mx,v=mx;
+        if(d!==0){if(mx===r)h=((g-b)/d)%6;else if(mx===g)h=(b-r)/d+2;else h=(r-g)/d+4;h/=6;if(h<0)h+=1;}
+        h=(h+shift)%1;
+        const hi=Math.floor(h*6),f=h*6-hi,p_=v*(1-s),q=v*(1-f*s),t_=v*(1-(1-f)*s);
+        let rr,gg,bb;
+        switch(hi%6){case 0:rr=v;gg=t_;bb=p_;break;case 1:rr=q;gg=v;bb=p_;break;case 2:rr=p_;gg=v;bb=t_;break;case 3:rr=p_;gg=q;bb=v;break;case 4:rr=t_;gg=p_;bb=v;break;default:rr=v;gg=p_;bb=q;}
+        px[i]=rr*255;px[i+1]=gg*255;px[i+2]=bb*255;
       }
     }
 
-    // Glitch horizontal shift
-    if(opts._glitchShift && opts._glitchShift!==0){
-      const copy=new Uint8ClampedArray(px);
-      const blockH=Math.max(2,Math.floor(h*0.05));
-      const startY=Math.floor(Math.random()*(h-blockH));
-      for(let y=startY;y<startY+blockH&&y<h;y++){
-        const shift=opts._glitchShift;
-        for(let x=0;x<w;x++){
-          const srcX=Math.min(w-1,Math.max(0,x+shift));
-          const dst=(y*w+x)*4, src=(y*w+srcX)*4;
-          px[dst]=copy[src]; px[dst+1]=copy[src+1]; px[dst+2]=copy[src+2];
+    // Solarize
+    if(opts._solarize!==undefined){
+      const th=opts._solarize;
+      for(let i=0;i<px.length;i+=4){
+        for(let c=0;c<3;c++){
+          if(px[i+c]>th) px[i+c]=255-px[i+c];
         }
       }
     }
 
-    // Build modified imageData for dithering
-    const modData=new ImageData(new Uint8ClampedArray(px),w,h);
-    const result=ditherImage(modData,{...opts,_glitchShift:undefined,_rgbSplit:undefined,_scanPos:undefined,_scanInt:undefined,_waveTime:undefined,_waveInt:undefined});
+    // RGB Split
+    if(opts._rgbSplit && Math.abs(opts._rgbSplit)>0.5){
+      const shift=Math.round(opts._rgbSplit);
+      const copy=new Uint8ClampedArray(px);
+      for(let y=0;y<h_;y++) for(let x=0;x<w_;x++){
+        const idx=(y*w_+x)*4;
+        const srcR=Math.min(w_-1,Math.max(0,x+shift));
+        const srcB=Math.min(w_-1,Math.max(0,x-shift));
+        px[idx]=copy[(y*w_+srcR)*4];
+        px[idx+2]=copy[(y*w_+srcB)*4+2];
+      }
+    }
+
+    // Glitch block shift
+    if(opts._glitchShift&&opts._glitchShift!==0){
+      const copy=new Uint8ClampedArray(px);
+      const bSz=opts._glitchBlockSize||5;
+      const numBands=1+Math.floor(Math.random()*3);
+      for(let band=0;band<numBands;band++){
+        const blockH=Math.max(2,Math.floor(h_*bSz*0.01));
+        const startY=Math.floor(Math.random()*(h_-blockH));
+        const shift=Math.floor((Math.random()-0.5)*opts._glitchShift*2);
+        for(let y=startY;y<startY+blockH&&y<h_;y++){
+          for(let x=0;x<w_;x++){
+            const srcX=Math.min(w_-1,Math.max(0,x+shift));
+            const dst=(y*w_+x)*4,src=(y*w_+srcX)*4;
+            px[dst]=copy[src];px[dst+1]=copy[src+1];px[dst+2]=copy[src+2];
+          }
+        }
+      }
+    }
+
+    // Shake
+    if(opts._shakeX){
+      const copy=new Uint8ClampedArray(px);
+      const sx=opts._shakeX;
+      for(let y=0;y<h_;y++) for(let x=0;x<w_;x++){
+        const srcX=Math.min(w_-1,Math.max(0,x+sx));
+        const dst=(y*w_+x)*4,src=(y*w_+srcX)*4;
+        px[dst]=copy[src];px[dst+1]=copy[src+1];px[dst+2]=copy[src+2];
+      }
+    }
+
+    // Film Grain (pre-dither)
+    if(opts._filmGrain){
+      const seed=opts._grainSeed||0;
+      const gInt=opts._grainInt*0.01;
+      const gVar=(opts._grainVar||50)*0.01;
+      let rng=seed*1234567+7654321;
+      for(let i=0;i<px.length;i+=4){
+        rng=(rng*16807+0)%2147483647;
+        const n=((rng/2147483647)-0.5)*gInt*gVar*100;
+        px[i]=Math.max(0,Math.min(255,px[i]+n));
+        px[i+1]=Math.max(0,Math.min(255,px[i+1]+n));
+        px[i+2]=Math.max(0,Math.min(255,px[i+2]+n));
+      }
+    }
+
+    // Melt
+    if(opts._melt){
+      const copy=new Uint8ClampedArray(px);
+      const mt=opts._meltTime||0, mi=opts._meltInt||50;
+      for(let x=0;x<w_;x++){
+        const drip=Math.floor(Math.sin(x*0.05+mt*3)*mi*0.05*mt*10)%(h_/2);
+        if(drip>0){
+          for(let y=h_-1;y>=drip;y--){
+            const dst=(y*w_+x)*4,src=((y-drip)*w_+x)*4;
+            px[dst]=copy[src];px[dst+1]=copy[src+1];px[dst+2]=copy[src+2];
+          }
+        }
+      }
+    }
+
+    // ─── DITHER ──────────────────────────────────────────────────
+    const modData=new ImageData(new Uint8ClampedArray(px),w_,h_);
+    const cleanOpts={...opts};
+    Object.keys(cleanOpts).forEach(k=>{if(k.startsWith("_"))delete cleanOpts[k];});
+    const result=ditherImage(modData,cleanOpts);
     const rpx=result.data;
 
-    // Scanline post-effect
-    if(opts._scanPos!==undefined){
-      const scanY=Math.floor(opts._scanPos*h);
-      const thick=Math.max(4,Math.floor(h*0.04));
-      const intensity=opts._scanInt/100;
-      for(let y=Math.max(0,scanY-thick);y<Math.min(h,scanY+thick);y++){
-        const dist=Math.abs(y-scanY)/thick;
-        const boost=(1-dist)*intensity*180;
-        for(let x=0;x<w;x++){
-          const idx=(y*w+x)*4;
+    // ─── POST-DITHER effects ─────────────────────────────────────
+
+    // Invert
+    if(opts._invertAmount){
+      for(let i=0;i<rpx.length;i+=4){
+        rpx[i]=255-rpx[i];rpx[i+1]=255-rpx[i+1];rpx[i+2]=255-rpx[i+2];
+      }
+    }
+
+    // Scanline
+    if(opts._scanPos!==undefined&&opts._scanInt){
+      const dir=opts._scanDir||"down";
+      const thick=Math.max(4,Math.floor((dir==="left"||dir==="right"?w_:h_)*0.02*(1+(opts._scanWidth||40)*0.02)));
+      const isH=dir==="down"||dir==="up";
+      const maxDim=isH?h_:w_;
+      const scanP=Math.floor(opts._scanPos*maxDim);
+      for(let a=Math.max(0,scanP-thick);a<Math.min(maxDim,scanP+thick);a++){
+        const dist=Math.abs(a-scanP)/thick;
+        const boost=(1-dist*dist)*opts._scanInt*1.8;
+        for(let b=0;b<(isH?w_:h_);b++){
+          const x=isH?b:a, y=isH?a:b;
+          const idx=(y*w_+x)*4;
           rpx[idx]=Math.min(255,rpx[idx]+boost);
           rpx[idx+1]=Math.min(255,rpx[idx+1]+boost);
           rpx[idx+2]=Math.min(255,rpx[idx+2]+boost);
@@ -771,14 +1018,15 @@ export default function DitherToneApp(){
       }
     }
 
-    // Wave post-effect: apply per-row DPI variation is expensive,
-    // instead apply brightness wave for visible effect
+    // Wave post-effect
     if(opts._waveTime!==undefined){
       const wt=opts._waveTime, wi=opts._waveInt/100;
-      for(let y=0;y<h;y++){
-        const wave=Math.sin(y*0.05+wt)*wi*60;
-        for(let x=0;x<w;x++){
-          const idx=(y*w+x)*4;
+      const wl=0.02+(opts._wavelen||50)*0.001;
+      const amp=(opts._waveAmp||50)*0.01*80;
+      for(let y=0;y<h_;y++){
+        const wave=Math.sin(y*wl+wt)*wi*amp;
+        for(let x=0;x<w_;x++){
+          const idx=(y*w_+x)*4;
           rpx[idx]=Math.min(255,Math.max(0,rpx[idx]+wave));
           rpx[idx+1]=Math.min(255,Math.max(0,rpx[idx+1]+wave));
           rpx[idx+2]=Math.min(255,Math.max(0,rpx[idx+2]+wave));
@@ -786,10 +1034,83 @@ export default function DitherToneApp(){
       }
     }
 
+    // CRT scanlines
+    if(opts._crt){
+      const gap=opts._crtGap||3;
+      for(let y=0;y<h_;y++){
+        if(y%gap===0){
+          const dark=0.3;
+          for(let x=0;x<w_;x++){
+            const idx=(y*w_+x)*4;
+            rpx[idx]*=dark;rpx[idx+1]*=dark;rpx[idx+2]*=dark;
+          }
+        }
+      }
+    }
+
+    // VHS scanlines
+    if(opts._vhsLines){
+      for(let y=0;y<h_;y+=3){
+        const dim=0.7+Math.random()*0.2;
+        for(let x=0;x<w_;x++){
+          const idx=(y*w_+x)*4;
+          rpx[idx]*=dim;rpx[idx+1]*=dim;rpx[idx+2]*=dim;
+        }
+      }
+    }
+
+    // TV Static overlay
+    if(opts._tvStatic){
+      const bSz=opts._tvBlockSize||4;
+      const dens=opts._tvDensity||0.5;
+      for(let by=0;by<h_;by+=bSz) for(let bx=0;bx<w_;bx+=bSz){
+        if(Math.random()>dens) continue;
+        const val=Math.random()*255;
+        for(let dy=0;dy<bSz&&by+dy<h_;dy++) for(let dx=0;dx<bSz&&bx+dx<w_;dx++){
+          const idx=((by+dy)*w_+(bx+dx))*4;
+          rpx[idx]=val;rpx[idx+1]=val;rpx[idx+2]=val;
+        }
+      }
+    }
+
+    // Spotlight
+    if(opts._spotlight){
+      const pos=opts._spotPos||0.5;
+      const rad=Math.max(0.1,(opts._spotRadius||40)*0.01)*Math.max(w_,h_)*0.5;
+      const dark=1-opts._spotInt*0.008;
+      const cx=pos*w_,cy=h_*0.5;
+      for(let y=0;y<h_;y++) for(let x=0;x<w_;x++){
+        const dx=x-cx,dy=y-cy;
+        const d=Math.sqrt(dx*dx+dy*dy);
+        const falloff=Math.max(dark,Math.min(1,1-(d-rad*0.5)/(rad*0.5)));
+        const idx=(y*w_+x)*4;
+        rpx[idx]*=falloff;rpx[idx+1]*=falloff;rpx[idx+2]*=falloff;
+      }
+    }
+
+    // Vignette
+    if(opts._vignette){
+      const size=opts._vigSize||0.5;
+      const dark=opts._vigDark||0.5;
+      const cx=w_/2,cy=h_/2;
+      const maxR=Math.sqrt(cx*cx+cy*cy);
+      const innerR=maxR*size;
+      for(let y=0;y<h_;y++) for(let x=0;x<w_;x++){
+        const dx=x-cx,dy=y-cy;
+        const d=Math.sqrt(dx*dx+dy*dy);
+        if(d>innerR){
+          const falloff=1-Math.min(1,(d-innerR)/(maxR-innerR))*dark;
+          const idx=(y*w_+x)*4;
+          rpx[idx]*=falloff;rpx[idx+1]*=falloff;rpx[idx+2]*=falloff;
+        }
+      }
+    }
+
     const out=canvasRef.current;
-    out.width=w; out.height=h;
+    out.width=w_; out.height=h_;
     out.getContext("2d").putImageData(result,0,0);
-  },[algorithm,colorMode,palette,dpiScale,brightness,contrast,blurAmt,sharpenAmt,noise,halftoneAngle,animType,animSpeed,animIntensity]);
+  },[algorithm,colorMode,palette,dpiScale,brightness,contrast,blurAmt,sharpenAmt,noise,halftoneAngle,
+     animType,animSpeed,animIntensity,animWaveform,animLoopMode,animEasing,animDirection,animParam1,animParam2,animDuration]);
 
   // Animation preview loop
   const animLoop=useCallback((timestamp)=>{
@@ -1224,30 +1545,115 @@ export default function DitherToneApp(){
 
             {activeTab==="anim"&&<>
               <div style={{fontSize:8,color:"#444",letterSpacing:2,marginBottom:10,fontWeight:700}}>ANIMATION TYPE</div>
-              <div style={{display:"flex",flexDirection:"column",gap:2,marginBottom:16}}>
-                {Object.entries(ANIM_TYPES).map(([name,def])=>(
-                  <button key={name} onClick={()=>setAnimType(name)} style={{
-                    background:animType===name?"#1c1c1c":"transparent",
-                    color:animType===name?"#ff3e3e":"#777",
-                    border:animType===name?"1px solid #ff3e3e22":"1px solid transparent",
-                    padding:"5px 10px",fontSize:10.5,fontFamily:F,
-                    cursor:"pointer",textAlign:"left",borderRadius:3,
-                    width:"100%",display:"block",marginBottom:0,
-                    fontWeight:animType===name?600:400
-                  }}>
-                    <div>{name}</div>
-                    {def&&<div style={{fontSize:8,color:"#444",marginTop:2,fontWeight:400}}>{def.desc}</div>}
-                  </button>
-                ))}
-              </div>
+              {/* None option */}
+              <button onClick={()=>setAnimType("None")} style={{
+                background:animType==="None"?"#1c1c1c":"transparent",
+                color:animType==="None"?"#ff3e3e":"#777",
+                border:animType==="None"?"1px solid #ff3e3e22":"1px solid transparent",
+                padding:"5px 10px",fontSize:10.5,fontFamily:F,
+                cursor:"pointer",textAlign:"left",borderRadius:3,
+                width:"100%",display:"block",marginBottom:4,
+                fontWeight:animType==="None"?600:400
+              }}>None</button>
+
+              {Object.entries(ANIM_CATEGORIES).map(([cat,anims])=>(
+                <div key={cat} style={{marginBottom:4}}>
+                  <div style={{fontSize:7,color:"#333",letterSpacing:2,fontWeight:700,padding:"4px 8px"}}>{cat}</div>
+                  {anims.map(a=>(
+                    <button key={a.name} onClick={()=>{
+                      setAnimType(a.name);
+                      if(a.params){
+                        setAnimParam1(a.params[0]?.def||50);
+                        setAnimParam2(a.params[1]?.def||50);
+                      }
+                    }} style={{
+                      background:animType===a.name?"#1c1c1c":"transparent",
+                      color:animType===a.name?"#ff3e3e":"#777",
+                      border:animType===a.name?"1px solid #ff3e3e22":"1px solid transparent",
+                      padding:"4px 10px",fontSize:10,fontFamily:F,
+                      cursor:"pointer",textAlign:"left",borderRadius:3,
+                      width:"100%",display:"block",marginBottom:0,
+                      fontWeight:animType===a.name?600:400
+                    }}>
+                      <div>{a.name}</div>
+                      <div style={{fontSize:7.5,color:"#444",marginTop:1,fontWeight:400}}>{a.desc}</div>
+                    </button>
+                  ))}
+                </div>
+              ))}
 
               {animType!=="None"&&<>
-                <div style={{height:1,background:"#1a1a1a",margin:"8px 0 12px"}}/>
-                <div style={{fontSize:8,color:"#444",letterSpacing:2,marginBottom:12,fontWeight:700}}>PARAMETERS</div>
+                <div style={{height:1,background:"#1a1a1a",margin:"10px 0 12px"}}/>
+                <div style={{fontSize:8,color:"#444",letterSpacing:2,marginBottom:10,fontWeight:700}}>PARAMETERS</div>
                 <Slider label="Speed" value={animSpeed} onChange={setAnimSpeed} min={5} max={100}/>
                 <Slider label="Intensity" value={animIntensity} onChange={setAnimIntensity} min={5} max={100}/>
 
+                {/* Per-animation custom params */}
+                {(()=>{
+                  const def=getAnimDef(animType);
+                  if(!def||!def.params) return null;
+                  return <>
+                    {def.params[0]&&<Slider label={def.params[0].label} value={animParam1} onChange={setAnimParam1} min={0} max={100}/>}
+                    {def.params[1]&&<Slider label={def.params[1].label} value={animParam2} onChange={setAnimParam2} min={0} max={100}/>}
+                  </>;
+                })()}
+
                 <div style={{height:1,background:"#1a1a1a",margin:"8px 0 12px"}}/>
+                <div style={{fontSize:8,color:"#444",letterSpacing:2,marginBottom:8,fontWeight:700}}>WAVEFORM</div>
+                <div style={{display:"flex",gap:3,marginBottom:12,flexWrap:"wrap"}}>
+                  {["sine","triangle","square","sawtooth"].map(w=>(
+                    <button key={w} onClick={()=>setAnimWaveform(w)} style={{
+                      background:animWaveform===w?"#ff3e3e":"#161616",
+                      color:animWaveform===w?"#000":"#666",
+                      border:animWaveform===w?"none":"1px solid #222",
+                      padding:"3px 8px",fontSize:8,fontFamily:F,cursor:"pointer",
+                      borderRadius:3,fontWeight:600,letterSpacing:0.5,textTransform:"capitalize"
+                    }}>{w}</button>
+                  ))}
+                </div>
+
+                <div style={{fontSize:8,color:"#444",letterSpacing:2,marginBottom:8,fontWeight:700}}>EASING</div>
+                <div style={{display:"flex",gap:3,marginBottom:12,flexWrap:"wrap"}}>
+                  {["linear","ease-in","ease-out","ease-in-out","bounce","elastic"].map(e=>(
+                    <button key={e} onClick={()=>setAnimEasing(e)} style={{
+                      background:animEasing===e?"#ff3e3e":"#161616",
+                      color:animEasing===e?"#000":"#666",
+                      border:animEasing===e?"none":"1px solid #222",
+                      padding:"3px 6px",fontSize:7.5,fontFamily:F,cursor:"pointer",
+                      borderRadius:3,fontWeight:600,letterSpacing:0.3
+                    }}>{e}</button>
+                  ))}
+                </div>
+
+                <div style={{fontSize:8,color:"#444",letterSpacing:2,marginBottom:8,fontWeight:700}}>LOOP MODE</div>
+                <div style={{display:"flex",gap:3,marginBottom:12}}>
+                  {["loop","ping-pong","one-shot"].map(m=>(
+                    <button key={m} onClick={()=>setAnimLoopMode(m)} style={{
+                      background:animLoopMode===m?"#ff3e3e":"#161616",
+                      color:animLoopMode===m?"#000":"#666",
+                      border:animLoopMode===m?"none":"1px solid #222",
+                      padding:"3px 8px",fontSize:8,fontFamily:F,cursor:"pointer",
+                      borderRadius:3,fontWeight:600,letterSpacing:0.5
+                    }}>{m}</button>
+                  ))}
+                </div>
+
+                {(animType==="Scan"||animType==="Wave"||animType==="Spotlight")&&<>
+                  <div style={{fontSize:8,color:"#444",letterSpacing:2,marginBottom:8,fontWeight:700}}>DIRECTION</div>
+                  <div style={{display:"flex",gap:3,marginBottom:12}}>
+                    {["down","up","left","right"].map(d=>(
+                      <button key={d} onClick={()=>setAnimDirection(d)} style={{
+                        background:animDirection===d?"#ff3e3e":"#161616",
+                        color:animDirection===d?"#000":"#666",
+                        border:animDirection===d?"none":"1px solid #222",
+                        padding:"3px 8px",fontSize:8,fontFamily:F,cursor:"pointer",
+                        borderRadius:3,fontWeight:600,letterSpacing:0.5,textTransform:"capitalize"
+                      }}>{d}</button>
+                    ))}
+                  </div>
+                </>}
+
+                <div style={{height:1,background:"#1a1a1a",margin:"4px 0 12px"}}/>
                 <div style={{fontSize:8,color:"#444",letterSpacing:2,marginBottom:12,fontWeight:700}}>PREVIEW</div>
                 <button onClick={toggleAnimPreview} disabled={!image&&!videoSrc} style={{
                   width:"100%",background:animPlaying?"#ff3e3e":"#161616",
