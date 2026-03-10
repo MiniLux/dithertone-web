@@ -171,38 +171,63 @@ const ED_KERNELS = {
 // MAIN DITHERING ENGINE
 // ═══════════════════════════════════════════════════════════════════
 function ditherImage(imageData, opts) {
-  const {algorithm,colorMode,palette,dpiScale,brightness,contrast,blur,sharpenAmt,noise,halftoneAngle}=opts;
+  const {algorithm,colorMode,palette,dpiScale,brightness,contrast,blur,sharpenAmt,noise,halftoneAngle,
+    errorStrength=100,serpentine=false,thresholdBias=0,dotGain=0,patternAngle=0,lineWeight=100,
+    fmFrequency=100,fmDepth=100,fmDirection="horizontal",spreadAmount=100,invertOutput=false,gammaCorrect=100}=opts;
   const w=imageData.width, h=imageData.height;
   const data=new Uint8ClampedArray(imageData.data);
   const colors=PALETTES[palette]||PALETTES["1-Bit B&W"];
   const scale=Math.max(1,Math.round(72/dpiScale));
+  const errMul=errorStrength/100;
+  const thBias=thresholdBias*2.55;
+  const lwMul=lineWeight/100;
+  const spMul=spreadAmount/100;
+  const gamma=gammaCorrect/100;
 
   preProcess(data,w,h,brightness,contrast,blur,sharpenAmt,noise);
+
+  // Gamma correction
+  if(gamma!==1){
+    for(let i=0;i<data.length;i+=4)
+      for(let c=0;c<3;c++)
+        data[i+c]=Math.round(255*Math.pow(data[i+c]/255,gamma));
+  }
 
   const quantize=(r,g,b)=>{
     if(colorMode==="Mono"||colorMode==="Tonal"){const l=lumin(r,g,b);return closestColor(l,l,l,colors);}
     return closestColor(r,g,b,colors);
   };
 
+  // Helper: invert at end
+  const finalize=(d)=>{
+    if(invertOutput) for(let i=0;i<d.data.length;i+=4){d.data[i]=255-d.data[i];d.data[i+1]=255-d.data[i+1];d.data[i+2]=255-d.data[i+2];}
+    return d;
+  };
+
   // ─── ERROR DIFFUSION ─────────────────────────────────────────
   if(ED_KERNELS[algorithm]){
     const k=ED_KERNELS[algorithm];
     const eR=new Float32Array(w*h),eG=new Float32Array(w*h),eB=new Float32Array(w*h);
-    for(let y=0;y<h;y++) for(let x=0;x<w;x++){
-      const idx=(y*w+x)*4, ei=y*w+x;
-      const r=data[idx]+eR[ei], g=data[idx+1]+eG[ei], b=data[idx+2]+eB[ei];
-      const c=quantize(r,g,b);
-      data[idx]=c[0]; data[idx+1]=c[1]; data[idx+2]=c[2];
-      const er=r-c[0], eg=g-c[1], eb=b-c[2];
-      for(const[dx,dy,wt] of k.spread){
-        const nx=x+dx,ny=y+dy;
-        if(nx>=0&&nx<w&&ny>=0&&ny<h){
-          const ni=ny*w+nx;
-          eR[ni]+=er*wt/k.div; eG[ni]+=eg*wt/k.div; eB[ni]+=eb*wt/k.div;
+    for(let y=0;y<h;y++){
+      const reverse=serpentine&&(y%2===1);
+      const startX=reverse?w-1:0, endX=reverse?-1:w, stepX=reverse?-1:1;
+      for(let x=startX;x!==endX;x+=stepX){
+        const idx=(y*w+x)*4, ei=y*w+x;
+        const r=data[idx]+eR[ei]+thBias, g=data[idx+1]+eG[ei]+thBias, b=data[idx+2]+eB[ei]+thBias;
+        const c=quantize(r,g,b);
+        data[idx]=c[0]; data[idx+1]=c[1]; data[idx+2]=c[2];
+        const er=(r-thBias-c[0])*errMul, eg=(g-thBias-c[1])*errMul, eb=(b-thBias-c[2])*errMul;
+        for(const[ddx,dy,wt] of k.spread){
+          const dx2=reverse?-ddx:ddx;
+          const nx=x+dx2,ny=y+dy;
+          if(nx>=0&&nx<w&&ny>=0&&ny<h){
+            const ni=ny*w+nx;
+            eR[ni]+=er*wt/k.div; eG[ni]+=eg*wt/k.div; eB[ni]+=eb*wt/k.div;
+          }
         }
       }
     }
-    return new ImageData(data,w,h);
+    return finalize(new ImageData(data,w,h));
   }
 
   // ─── ORDERED / BAYER ──────────────────────────────────────────
@@ -211,22 +236,23 @@ function ditherImage(imageData, opts) {
     for(let y=0;y<h;y++) for(let x=0;x<w;x++){
       const idx=(y*w+x)*4;
       const sx=Math.floor(x/scale)%n, sy=Math.floor(y/scale)%n;
-      const th=((matrix[sy][sx]+0.5)/mx-0.5)*255;
+      const th=((matrix[sy][sx]+0.5)/mx-0.5)*255*spMul+thBias;
       const c=quantize(data[idx]+th,data[idx+1]+th,data[idx+2]+th);
       data[idx]=c[0]; data[idx+1]=c[1]; data[idx+2]=c[2];
     }
   };
-  if(algorithm==="Bayer 2x2"){ordDither(B2);return new ImageData(data,w,h);}
-  if(algorithm==="Bayer 4x4"){ordDither(B4);return new ImageData(data,w,h);}
-  if(algorithm==="Bayer 8x8"){ordDither(B8);return new ImageData(data,w,h);}
-  if(algorithm==="Bayer 16x16"){ordDither(B16);return new ImageData(data,w,h);}
-  if(algorithm==="Clustered Dot 4x4"){ordDither(CLUSTER4);return new ImageData(data,w,h);}
-  if(algorithm==="Clustered Dot 8x8"){ordDither(CLUSTER8);return new ImageData(data,w,h);}
+  if(algorithm==="Bayer 2x2"){ordDither(B2);return finalize(new ImageData(data,w,h));}
+  if(algorithm==="Bayer 4x4"){ordDither(B4);return finalize(new ImageData(data,w,h));}
+  if(algorithm==="Bayer 8x8"){ordDither(B8);return finalize(new ImageData(data,w,h));}
+  if(algorithm==="Bayer 16x16"){ordDither(B16);return finalize(new ImageData(data,w,h));}
+  if(algorithm==="Clustered Dot 4x4"){ordDither(CLUSTER4);return finalize(new ImageData(data,w,h));}
+  if(algorithm==="Clustered Dot 8x8"){ordDither(CLUSTER8);return finalize(new ImageData(data,w,h));}
 
   // ─── HALFTONE VARIANTS ────────────────────────────────────────
   if(algorithm.startsWith("Halftone")){
     const aRad=(halftoneAngle*Math.PI)/180;
-    const ds=Math.max(2,scale*3);
+    const ds=Math.max(2,scale*3*lwMul);
+    const gain=dotGain*0.01;
     const cs=Math.cos(aRad),sn=Math.sin(aRad);
     for(let y=0;y<h;y++) for(let x=0;x<w;x++){
       const idx=(y*w+x)*4;
@@ -238,71 +264,106 @@ function ditherImage(imageData, opts) {
       else if(algorithm==="Halftone Diamond") dist=(Math.abs(cx)+Math.abs(cy))/(ds*0.7);
       else if(algorithm==="Halftone Ellipse") dist=Math.sqrt(cx*cx*1.5+cy*cy)/(ds*0.7);
       else dist=Math.max(Math.abs(cx),Math.abs(cy))/(ds*0.5);
+      dist=Math.max(0,dist-gain);
       const l=lumin(data[idx],data[idx+1],data[idx+2])/255;
+      const biased=l+(thBias/255);
       if(colorMode==="Mono"||colorMode==="Tonal"){
-        const on=l>dist;
+        const on=biased>dist;
         const c=on?colors[colors.length-1]:colors[0];
         data[idx]=c[0];data[idx+1]=c[1];data[idx+2]=c[2];
       } else {
-        for(let ch=0;ch<3;ch++) data[idx+ch]=(data[idx+ch]/255)>dist?255:0;
+        for(let ch=0;ch<3;ch++) data[idx+ch]=(data[idx+ch]/255+thBias/255)>dist?255:0;
         const c=closestColor(data[idx],data[idx+1],data[idx+2],colors);
         data[idx]=c[0];data[idx+1]=c[1];data[idx+2]=c[2];
       }
     }
-    return new ImageData(data,w,h);
+    return finalize(new ImageData(data,w,h));
   }
 
   // ─── FM MODULATION ────────────────────────────────────────────
   if(algorithm==="FM Modulation"){
-    const freq=Math.max(0.5,12/scale);
-    for(let y=0;y<h;y++){
-      let phase=0;
-      for(let x=0;x<w;x++){
+    const freq=Math.max(0.1,12/scale*(fmFrequency/100));
+    const depth=fmDepth/100;
+    const isVert=fmDirection==="vertical";
+    const isDiag=fmDirection==="diagonal";
+    if(isVert){
+      for(let x=0;x<w;x++){let phase=0;for(let y=0;y<h;y++){
         const idx=(y*w+x)*4;
         const l=lumin(data[idx],data[idx+1],data[idx+2])/255;
-        phase+=freq*(1-l*0.9);
+        phase+=freq*(1-l*0.9*depth);
         const wave=Math.sin(phase*Math.PI*2);
-        const th=(wave+1)/2;
+        const th=(wave+1)/2+(thBias/255);
         const on=l>th;
         const c=quantize(on?255:0,on?255:0,on?255:0);
         data[idx]=c[0];data[idx+1]=c[1];data[idx+2]=c[2];
+      }}
+    } else if(isDiag){
+      // Process along diagonals
+      for(let d=0;d<w+h-1;d++){let phase=0;
+        const startX=Math.max(0,d-h+1),endX=Math.min(d,w-1);
+        for(let x=startX;x<=endX;x++){const y=d-x;
+          const idx=(y*w+x)*4;
+          const l=lumin(data[idx],data[idx+1],data[idx+2])/255;
+          phase+=freq*(1-l*0.9*depth)*0.7;
+          const wave=Math.sin(phase*Math.PI*2);
+          const th=(wave+1)/2+(thBias/255);
+          const on=l>th;
+          const c=quantize(on?255:0,on?255:0,on?255:0);
+          data[idx]=c[0];data[idx+1]=c[1];data[idx+2]=c[2];
+        }
       }
+    } else {
+      for(let y=0;y<h;y++){let phase=0;for(let x=0;x<w;x++){
+        const idx=(y*w+x)*4;
+        const l=lumin(data[idx],data[idx+1],data[idx+2])/255;
+        phase+=freq*(1-l*0.9*depth);
+        const wave=Math.sin(phase*Math.PI*2);
+        const th=(wave+1)/2+(thBias/255);
+        const on=l>th;
+        const c=quantize(on?255:0,on?255:0,on?255:0);
+        data[idx]=c[0];data[idx+1]=c[1];data[idx+2]=c[2];
+      }}
     }
-    return new ImageData(data,w,h);
+    return finalize(new ImageData(data,w,h));
   }
 
   // ─── AM MODULATION ────────────────────────────────────────────
   if(algorithm==="AM Modulation"){
-    const freq=Math.max(1,8/scale);
+    const freq=Math.max(0.2,8/scale*(fmFrequency/100));
+    const depth=fmDepth/100;
     for(let y=0;y<h;y++) for(let x=0;x<w;x++){
       const idx=(y*w+x)*4;
       const l=lumin(data[idx],data[idx+1],data[idx+2])/255;
       const carrier=(Math.sin(x*freq*0.3)*Math.sin(y*freq*0.3)+1)/2;
-      const mod=carrier*l;
-      const c=quantize(mod>0.5?255:0,mod>0.5?255:0,mod>0.5?255:0);
+      const mod=carrier*l*depth+(1-depth)*l;
+      const biased=mod+(thBias/255);
+      const c=quantize(biased>0.5?255:0,biased>0.5?255:0,biased>0.5?255:0);
       data[idx]=c[0];data[idx+1]=c[1];data[idx+2]=c[2];
     }
-    return new ImageData(data,w,h);
+    return finalize(new ImageData(data,w,h));
   }
 
   // ─── WAVE MODULATION ──────────────────────────────────────────
   if(algorithm==="Wave Modulation"){
-    const freq=Math.max(0.5,10/scale);
+    const freq=Math.max(0.1,10/scale*(fmFrequency/100));
+    const depth=fmDepth/100;
     for(let y=0;y<h;y++) for(let x=0;x<w;x++){
       const idx=(y*w+x)*4;
       const l=lumin(data[idx],data[idx+1],data[idx+2])/255;
-      const wave=Math.sin(y*freq*0.5+l*Math.PI*4);
+      const coord=fmDirection==="vertical"?x:fmDirection==="diagonal"?(x+y)*0.7:y;
+      const wave=Math.sin(coord*freq*0.5+l*Math.PI*4*depth);
       const th=(wave+1)/2;
-      const on=l>th*0.7;
+      const on=l>th*0.7+(thBias/255);
       const c=quantize(on?255:0,on?255:0,on?255:0);
       data[idx]=c[0];data[idx+1]=c[1];data[idx+2]=c[2];
     }
-    return new ImageData(data,w,h);
+    return finalize(new ImageData(data,w,h));
   }
 
   // ─── CONTOUR MODULATION ───────────────────────────────────────
   if(algorithm==="Contour Modulation"){
-    const freq=Math.max(0.3,6/scale);
+    const freq=Math.max(0.05,6/scale*(fmFrequency/100));
+    const depth=fmDepth/100;
     for(let y=0;y<h;y++) for(let x=0;x<w;x++){
       const idx=(y*w+x)*4;
       const l=lumin(data[idx],data[idx+1],data[idx+2])/255;
@@ -310,40 +371,47 @@ function ditherImage(imageData, opts) {
       const lD=y<h-1?lumin(data[((y+1)*w+x)*4],data[((y+1)*w+x)*4+1],data[((y+1)*w+x)*4+2])/255:l;
       const angle=Math.atan2(lD-l,lR-l);
       const phase=(x*Math.cos(angle)+y*Math.sin(angle))*freq;
-      const wave=(Math.sin(phase*Math.PI*2+l*Math.PI*6)+1)/2;
-      const on=l>wave*0.6;
+      const wave=(Math.sin(phase*Math.PI*2+l*Math.PI*6*depth)+1)/2;
+      const on=l>wave*0.6+(thBias/255);
       const c=quantize(on?255:0,on?255:0,on?255:0);
       data[idx]=c[0];data[idx+1]=c[1];data[idx+2]=c[2];
     }
-    return new ImageData(data,w,h);
+    return finalize(new ImageData(data,w,h));
   }
+
+  // ─── PATTERN HELPERS ──────────────────────────────────────────
+  const pRad=(patternAngle*Math.PI)/180;
+  const pCos=Math.cos(pRad),pSin=Math.sin(pRad);
+  const rotX=(x,y)=>x*pCos+y*pSin;
+  const rotY=(x,y)=>-x*pSin+y*pCos;
 
   // ─── BI-THREAD ────────────────────────────────────────────────
   if(algorithm==="Bi-Thread"){
-    const s=Math.max(2,scale*2);
+    const s=Math.max(2,scale*2*lwMul);
     for(let y=0;y<h;y++) for(let x=0;x<w;x++){
       const idx=(y*w+x)*4;
       const l=lumin(data[idx],data[idx+1],data[idx+2])/255;
-      const t1=((x+y)%s)/s;
-      const t2=((x-y+1000*s)%s)/s;
+      const rx=rotX(x,y),ry=rotY(x,y);
+      const t1=((rx+ry+9999*s)%s)/s;
+      const t2=((rx-ry+9999*s)%s)/s;
       const pattern=Math.min(t1,t2);
-      const on=l>pattern;
+      const on=l>pattern+(thBias/255);
       const c=quantize(on?255:0,on?255:0,on?255:0);
       data[idx]=c[0];data[idx+1]=c[1];data[idx+2]=c[2];
     }
-    return new ImageData(data,w,h);
+    return finalize(new ImageData(data,w,h));
   }
 
   // ─── CROSS-HATCH ──────────────────────────────────────────────
   if(algorithm==="Cross-Hatch"){
-    const s=Math.max(2,scale*2);
+    const s=Math.max(2,scale*2*lwMul);
     for(let y=0;y<h;y++) for(let x=0;x<w;x++){
       const idx=(y*w+x)*4;
-      const l=lumin(data[idx],data[idx+1],data[idx+2])/255;
-      const d1=((x+y)%(s*2))<s?1:0;
-      const d2=((x-y+1000*s)%(s*2))<s?1:0;
-      const hz=(y%(s*2))<s?1:0;
-      const vt=(x%(s*2))<s?1:0;
+      const l=lumin(data[idx],data[idx+1],data[idx+2])/255+(thBias/255);
+      const rx=rotX(x,y),ry=rotY(x,y);
+      const d1=((rx+ry+9999*s)%(s*2))<s?1:0;
+      const d2=((rx-ry+9999*s)%(s*2))<s?1:0;
+      const hz=(ry%(s*2)+s*2)%(s*2)<s?1:0;
       let on;
       if(l<0.2) on=true;
       else if(l<0.4) on=d1||d2||hz;
@@ -353,79 +421,83 @@ function ditherImage(imageData, opts) {
       const c=on?colors[0]:colors[colors.length-1];
       data[idx]=c[0];data[idx+1]=c[1];data[idx+2]=c[2];
     }
-    return new ImageData(data,w,h);
+    return finalize(new ImageData(data,w,h));
   }
 
   // ─── DIAGONAL WEAVE ───────────────────────────────────────────
   if(algorithm==="Diagonal Weave"){
-    const s=Math.max(3,scale*3);
+    const s=Math.max(3,scale*3*lwMul);
     for(let y=0;y<h;y++) for(let x=0;x<w;x++){
       const idx=(y*w+x)*4;
       const l=lumin(data[idx],data[idx+1],data[idx+2])/255;
-      const d=((x*2+y)%s)/s;
-      const a=((x+y*2+1000*s)%s)/s;
-      const on=l>(d+a)/2;
+      const rx=rotX(x,y),ry=rotY(x,y);
+      const d=((rx*2+ry+9999*s)%s)/s;
+      const a=((rx+ry*2+9999*s)%s)/s;
+      const on=l>(d+a)/2+(thBias/255);
       const c=quantize(on?255:0,on?255:0,on?255:0);
       data[idx]=c[0];data[idx+1]=c[1];data[idx+2]=c[2];
     }
-    return new ImageData(data,w,h);
+    return finalize(new ImageData(data,w,h));
   }
 
   // ─── HERRINGBONE ──────────────────────────────────────────────
   if(algorithm==="Herringbone"){
-    const s=Math.max(3,scale*3);
+    const s=Math.max(3,scale*3*lwMul);
     for(let y=0;y<h;y++) for(let x=0;x<w;x++){
       const idx=(y*w+x)*4;
       const l=lumin(data[idx],data[idx+1],data[idx+2])/255;
-      const block=Math.floor(y/s)%2;
-      const pattern=block===0?((x+y)%s)/s:((x-y+1000*s)%s)/s;
-      const on=l>pattern;
+      const rx=rotX(x,y),ry=rotY(x,y);
+      const block=Math.floor(ry/s)%2;
+      const pattern=block===0?((rx+ry+9999*s)%s)/s:((rx-ry+9999*s)%s)/s;
+      const on=l>pattern+(thBias/255);
       const c=quantize(on?255:0,on?255:0,on?255:0);
       data[idx]=c[0];data[idx+1]=c[1];data[idx+2]=c[2];
     }
-    return new ImageData(data,w,h);
+    return finalize(new ImageData(data,w,h));
   }
 
   // ─── BASKET WEAVE ─────────────────────────────────────────────
   if(algorithm==="Basket Weave"){
-    const s=Math.max(4,scale*4);
+    const s=Math.max(4,scale*4*lwMul);
     for(let y=0;y<h;y++) for(let x=0;x<w;x++){
       const idx=(y*w+x)*4;
       const l=lumin(data[idx],data[idx+1],data[idx+2])/255;
-      const bx=Math.floor(x/s)%2,by=Math.floor(y/s)%2;
-      const pattern=(bx^by)===0?(x%s)/s:(y%s)/s;
-      const on=l>pattern;
+      const rx=rotX(x,y),ry=rotY(x,y);
+      const bx=Math.floor((rx+9999*s)/s)%2,by=Math.floor((ry+9999*s)/s)%2;
+      const pattern=(bx^by)===0?((rx+9999*s)%s)/s:((ry+9999*s)%s)/s;
+      const on=l>pattern+(thBias/255);
       const c=quantize(on?255:0,on?255:0,on?255:0);
       data[idx]=c[0];data[idx+1]=c[1];data[idx+2]=c[2];
     }
-    return new ImageData(data,w,h);
+    return finalize(new ImageData(data,w,h));
   }
 
   // ─── LINEN ────────────────────────────────────────────────────
   if(algorithm==="Linen"){
-    const s=Math.max(2,scale*2);
+    const s=Math.max(2,scale*2*lwMul);
     for(let y=0;y<h;y++) for(let x=0;x<w;x++){
       const idx=(y*w+x)*4;
       const l=lumin(data[idx],data[idx+1],data[idx+2])/255;
-      const t1=(x%s)/s, t2=(y%s)/s;
-      const jitter=(Math.sin(x*0.7+y*1.3)*0.5+0.5)*0.3;
+      const rx=rotX(x,y),ry=rotY(x,y);
+      const t1=((rx+9999*s)%s)/s, t2=((ry+9999*s)%s)/s;
+      const jitter=(Math.sin(rx*0.7+ry*1.3)*0.5+0.5)*0.3;
       const pattern=(t1*t2+jitter)/1.3;
-      const on=l>pattern;
+      const on=l>pattern+(thBias/255);
       const c=quantize(on?255:0,on?255:0,on?255:0);
       data[idx]=c[0];data[idx+1]=c[1];data[idx+2]=c[2];
     }
-    return new ImageData(data,w,h);
+    return finalize(new ImageData(data,w,h));
   }
 
   // ─── RANDOM ───────────────────────────────────────────────────
   if(algorithm==="Random"){
     for(let y=0;y<h;y++) for(let x=0;x<w;x++){
       const idx=(y*w+x)*4;
-      const th=(Math.random()-0.5)*255;
+      const th=(Math.random()-0.5)*255*spMul+thBias;
       const c=quantize(data[idx]+th,data[idx+1]+th,data[idx+2]+th);
       data[idx]=c[0];data[idx+1]=c[1];data[idx+2]=c[2];
     }
-    return new ImageData(data,w,h);
+    return finalize(new ImageData(data,w,h));
   }
 
   // ─── BLUE NOISE ───────────────────────────────────────────────
@@ -433,16 +505,16 @@ function ditherImage(imageData, opts) {
     const n=BLUE16.length;
     for(let y=0;y<h;y++) for(let x=0;x<w;x++){
       const idx=(y*w+x)*4;
-      const th=(BLUE16[y%n][x%n]-0.5)*255;
+      const th=(BLUE16[y%n][x%n]-0.5)*255*spMul+thBias;
       const c=quantize(data[idx]+th,data[idx+1]+th,data[idx+2]+th);
       data[idx]=c[0];data[idx+1]=c[1];data[idx+2]=c[2];
     }
-    return new ImageData(data,w,h);
+    return finalize(new ImageData(data,w,h));
   }
 
   // ─── STIPPLE ──────────────────────────────────────────────────
   if(algorithm==="Stipple"){
-    const cs=Math.max(2,scale*2);
+    const cs=Math.max(2,scale*2*lwMul);
     for(let y=0;y<h;y++) for(let x=0;x<w;x++){
       const idx=(y*w+x)*4;
       const l=lumin(data[idx],data[idx+1],data[idx+2])/255;
@@ -451,12 +523,12 @@ function ditherImage(imageData, opts) {
       const dX=hash%cs, dY=(hash>>4)%cs;
       const lX=x%cs, lY=y%cs;
       const dist=Math.sqrt((lX-dX)**2+(lY-dY)**2);
-      const radius=(1-l)*cs*0.7;
+      const radius=(1-l+thBias/255)*cs*0.7;
       const on=dist<radius;
       const c=on?colors[0]:colors[colors.length-1];
       data[idx]=c[0];data[idx+1]=c[1];data[idx+2]=c[2];
     }
-    return new ImageData(data,w,h);
+    return finalize(new ImageData(data,w,h));
   }
 
   // ─── GRAIN ────────────────────────────────────────────────────
@@ -464,88 +536,96 @@ function ditherImage(imageData, opts) {
     for(let y=0;y<h;y++) for(let x=0;x<w;x++){
       const idx=(y*w+x)*4;
       const l=lumin(data[idx],data[idx+1],data[idx+2])/255;
-      const grainAmt=(1-Math.abs(l-0.5)*2)*0.6+0.1;
+      const grainAmt=((1-Math.abs(l-0.5)*2)*0.6+0.1)*spMul;
       const th=(Math.random()-0.5)*grainAmt;
-      const on=l>0.5+th;
+      const on=l>0.5+th+(thBias/255);
       const c=quantize(on?255:0,on?255:0,on?255:0);
       data[idx]=c[0];data[idx+1]=c[1];data[idx+2]=c[2];
     }
-    return new ImageData(data,w,h);
+    return finalize(new ImageData(data,w,h));
   }
 
   // ─── DIFFUSION NOISE ──────────────────────────────────────────
   if(algorithm==="Diffusion Noise"){
     let carry=0;
-    for(let y=0;y<h;y++) for(let x=0;x<w;x++){
-      const idx=(y*w+x)*4;
-      const l=lumin(data[idx],data[idx+1],data[idx+2])+carry*0.5;
-      const th=128+(Math.random()-0.5)*80;
-      const on=l>th;
-      carry=l-(on?255:0);
-      const c=quantize(on?255:0,on?255:0,on?255:0);
-      data[idx]=c[0];data[idx+1]=c[1];data[idx+2]=c[2];
+    const carryMul=errMul;
+    for(let y=0;y<h;y++){
+      const reverse=serpentine&&(y%2===1);
+      const startX=reverse?w-1:0,endX=reverse?-1:w,stepX=reverse?-1:1;
+      for(let x=startX;x!==endX;x+=stepX){
+        const idx=(y*w+x)*4;
+        const l=lumin(data[idx],data[idx+1],data[idx+2])+carry*0.5*carryMul;
+        const th=128+(Math.random()-0.5)*80*spMul+thBias;
+        const on=l>th;
+        carry=l-(on?255:0);
+        const c=quantize(on?255:0,on?255:0,on?255:0);
+        data[idx]=c[0];data[idx+1]=c[1];data[idx+2]=c[2];
+      }
     }
-    return new ImageData(data,w,h);
+    return finalize(new ImageData(data,w,h));
   }
 
   // ─── THRESHOLD ────────────────────────────────────────────────
   if(algorithm==="Threshold"){
     for(let y=0;y<h;y++) for(let x=0;x<w;x++){
       const idx=(y*w+x)*4;
-      const c=quantize(data[idx],data[idx+1],data[idx+2]);
+      const c=quantize(data[idx]+thBias,data[idx+1]+thBias,data[idx+2]+thBias);
       data[idx]=c[0];data[idx+1]=c[1];data[idx+2]=c[2];
     }
-    return new ImageData(data,w,h);
+    return finalize(new ImageData(data,w,h));
   }
 
   // ─── STRIPE ───────────────────────────────────────────────────
   if(algorithm==="Stripe"){
-    const s=Math.max(2,scale*2);
+    const s=Math.max(2,scale*2*lwMul);
+    const aRad=(patternAngle*Math.PI)/180;
     for(let y=0;y<h;y++) for(let x=0;x<w;x++){
       const idx=(y*w+x)*4;
       const l=lumin(data[idx],data[idx+1],data[idx+2])/255;
-      const on=l>(y%s)/s;
+      const coord=x*Math.sin(aRad)+y*Math.cos(aRad);
+      const on=l>((coord%s+s)%s)/s+(thBias/255);
       const c=on?colors[colors.length-1]:colors[0];
       data[idx]=c[0];data[idx+1]=c[1];data[idx+2]=c[2];
     }
-    return new ImageData(data,w,h);
+    return finalize(new ImageData(data,w,h));
   }
 
   // ─── SPIRAL ───────────────────────────────────────────────────
   if(algorithm==="Spiral"){
-    const cxC=w/2,cyC=h/2,freq=Math.max(0.5,8/scale);
+    const cxC=w/2,cyC=h/2,freq=Math.max(0.1,8/scale*(fmFrequency/100));
+    const arms=Math.max(1,Math.round(lwMul*2));
     for(let y=0;y<h;y++) for(let x=0;x<w;x++){
       const idx=(y*w+x)*4;
       const l=lumin(data[idx],data[idx+1],data[idx+2])/255;
       const dx=x-cxC,dy=y-cyC;
       const dist=Math.sqrt(dx*dx+dy*dy);
       const angle=Math.atan2(dy,dx);
-      const spiral=((angle/(Math.PI*2)+dist*freq*0.01)%1+1)%1;
-      const on=l>spiral;
+      const spiral=((angle*arms/(Math.PI*2)+dist*freq*0.01)%1+1)%1;
+      const on=l>spiral+(thBias/255);
       const c=quantize(on?255:0,on?255:0,on?255:0);
       data[idx]=c[0];data[idx+1]=c[1];data[idx+2]=c[2];
     }
-    return new ImageData(data,w,h);
+    return finalize(new ImageData(data,w,h));
   }
 
   // ─── CONCENTRIC ───────────────────────────────────────────────
   if(algorithm==="Concentric"){
-    const cxC=w/2,cyC=h/2,freq=Math.max(0.5,6/scale);
+    const cxC=w/2,cyC=h/2,freq=Math.max(0.1,6/scale*(fmFrequency/100));
     for(let y=0;y<h;y++) for(let x=0;x<w;x++){
       const idx=(y*w+x)*4;
       const l=lumin(data[idx],data[idx+1],data[idx+2])/255;
       const dx=x-cxC,dy=y-cyC;
       const ring=((Math.sqrt(dx*dx+dy*dy)*freq*0.05)%1+1)%1;
-      const on=l>ring;
+      const on=l>ring+(thBias/255);
       const c=quantize(on?255:0,on?255:0,on?255:0);
       data[idx]=c[0];data[idx+1]=c[1];data[idx+2]=c[2];
     }
-    return new ImageData(data,w,h);
+    return finalize(new ImageData(data,w,h));
   }
 
   // ─── VORONOI ──────────────────────────────────────────────────
   if(algorithm==="Voronoi"){
-    const cs=Math.max(4,scale*5);
+    const cs=Math.max(4,scale*5*lwMul);
     const gW=Math.ceil(w/cs)+2, gH=Math.ceil(h/cs)+2;
     const pts=[];
     for(let gy=0;gy<gH;gy++) for(let gx=0;gx<gW;gx++){
@@ -565,14 +645,14 @@ function ditherImage(imageData, opts) {
         }
       }
       const edge=minD2-minD;
-      const on=l>edge/cs*1.5;
+      const on=l>edge/cs*1.5*spMul+(thBias/255);
       const c=quantize(on?255:0,on?255:0,on?255:0);
       data[idx]=c[0];data[idx+1]=c[1];data[idx+2]=c[2];
     }
-    return new ImageData(data,w,h);
+    return finalize(new ImageData(data,w,h));
   }
 
-  return new ImageData(data,w,h);
+  return finalize(new ImageData(data,w,h));
 }
 
 // ═══════════════════════════════════════════════════════════════════
@@ -606,6 +686,19 @@ export default function DitherToneApp(){
   const [sharpenAmt,setSharpenAmt]=useState(0);
   const [noise,setNoise]=useState(0);
   const [halftoneAngle,setHalftoneAngle]=useState(45);
+  // ─── DITHER PARAMS ───────────────────────────────────────────
+  const [errorStrength,setErrorStrength]=useState(100);
+  const [serpentine,setSerpentine]=useState(false);
+  const [thresholdBias,setThresholdBias]=useState(0);
+  const [dotGain,setDotGain]=useState(0);
+  const [patternAngle,setPatternAngle]=useState(0);
+  const [lineWeight,setLineWeight]=useState(100);
+  const [fmFrequency,setFmFrequency]=useState(100);
+  const [fmDepth,setFmDepth]=useState(100);
+  const [fmDirection,setFmDirection]=useState("horizontal");
+  const [spreadAmount,setSpreadAmount]=useState(100);
+  const [invertOutput,setInvertOutput]=useState(false);
+  const [gammaCorrect,setGammaCorrect]=useState(100);
   const [processing,setProcessing]=useState(false);
   const [activeTab,setActiveTab]=useState("algo");
   const [isPlaying,setIsPlaying]=useState(false);
@@ -865,7 +958,7 @@ export default function DitherToneApp(){
     const ctx=orig.getContext("2d",{willReadFrequently:true});
 
     const baseOpts={algorithm,colorMode,palette,dpiScale,brightness,contrast,
-      blur:blurAmt,sharpenAmt,noise,halftoneAngle};
+      blur:blurAmt,sharpenAmt,noise,halftoneAngle,errorStrength,serpentine,thresholdBias,dotGain,patternAngle,lineWeight,fmFrequency,fmDepth,fmDirection,spreadAmount,invertOutput,gammaCorrect};
 
     const animDef=getAnimDef(animType);
     const w_=orig.width, h_=orig.height;
@@ -1110,6 +1203,7 @@ export default function DitherToneApp(){
     out.width=w_; out.height=h_;
     out.getContext("2d").putImageData(result,0,0);
   },[algorithm,colorMode,palette,dpiScale,brightness,contrast,blurAmt,sharpenAmt,noise,halftoneAngle,
+     errorStrength,serpentine,thresholdBias,dotGain,patternAngle,lineWeight,fmFrequency,fmDepth,fmDirection,spreadAmount,invertOutput,gammaCorrect,
      animType,animSpeed,animIntensity,animWaveform,animLoopMode,animEasing,animDirection,animParam1,animParam2,animDuration]);
 
   // Animation preview loop
@@ -1208,12 +1302,12 @@ export default function DitherToneApp(){
     const imgData=ctx.getImageData(0,0,orig.width,orig.height);
     const result=ditherImage(imgData,{
       algorithm,colorMode,palette,dpiScale,brightness,contrast,
-      blur:blurAmt,sharpenAmt,noise,halftoneAngle
+      blur:blurAmt,sharpenAmt,noise,halftoneAngle,errorStrength,serpentine,thresholdBias,dotGain,patternAngle,lineWeight,fmFrequency,fmDepth,fmDirection,spreadAmount,invertOutput,gammaCorrect
     });
     const out=canvasRef.current;
     out.width=orig.width; out.height=orig.height;
     out.getContext("2d").putImageData(result,0,0);
-  },[algorithm,colorMode,palette,dpiScale,brightness,contrast,blurAmt,sharpenAmt,noise,halftoneAngle]);
+  },[algorithm,colorMode,palette,dpiScale,brightness,contrast,blurAmt,sharpenAmt,noise,halftoneAngle,errorStrength,serpentine,thresholdBias,dotGain,patternAngle,lineWeight,fmFrequency,fmDepth,fmDirection,spreadAmount,invertOutput,gammaCorrect]);
 
   useEffect(()=>{
     if(mediaType==="image"&&image){
@@ -1236,13 +1330,13 @@ export default function DitherToneApp(){
     sc.getContext("2d").drawImage(orig,0,0,sw,sh);
     const result=ditherImage(sc.getContext("2d").getImageData(0,0,sw,sh),{
       algorithm,colorMode,palette,dpiScale,brightness,contrast,
-      blur:blurAmt,sharpenAmt,noise,halftoneAngle
+      blur:blurAmt,sharpenAmt,noise,halftoneAngle,errorStrength,serpentine,thresholdBias,dotGain,patternAngle,lineWeight,fmFrequency,fmDepth,fmDirection,spreadAmount,invertOutput,gammaCorrect
     });
     const out=canvasRef.current;
     out.width=sw;out.height=sh;
     out.getContext("2d").putImageData(result,0,0);
     animFrameRef.current=requestAnimationFrame(processVideoFrame);
-  },[algorithm,colorMode,palette,dpiScale,brightness,contrast,blurAmt,sharpenAmt,noise,halftoneAngle]);
+  },[algorithm,colorMode,palette,dpiScale,brightness,contrast,blurAmt,sharpenAmt,noise,halftoneAngle,errorStrength,serpentine,thresholdBias,dotGain,patternAngle,lineWeight,fmFrequency,fmDepth,fmDirection,spreadAmount,invertOutput,gammaCorrect]);
 
   const handleFile=(e)=>{
     const file=e.target.files[0]; if(!file)return;
@@ -1509,19 +1603,121 @@ export default function DitherToneApp(){
               </div>
             </>}
 
-            {activeTab==="adjust"&&<>
+            {activeTab==="adjust"&&(()=>{
+              const isED=!!ED_KERNELS[algorithm];
+              const isOrd=algorithm.startsWith("Bayer")||algorithm.startsWith("Clustered");
+              const isHT=algorithm.startsWith("Halftone");
+              const isMod=["FM Modulation","AM Modulation","Wave Modulation","Contour Modulation"].includes(algorithm);
+              const isPat=["Cross-Hatch","Bi-Thread","Diagonal Weave","Herringbone","Basket Weave","Linen","Stripe"].includes(algorithm);
+              const isNoise=["Random","Blue Noise","Stipple","Grain","Diffusion Noise"].includes(algorithm);
+              const isSpecial=["Threshold","Spiral","Concentric","Voronoi"].includes(algorithm);
+              return <>
               <div style={{fontSize:8,color:"#444",letterSpacing:2,marginBottom:12,fontWeight:700}}>PRE-PROCESSING</div>
               <Slider label="Brightness" value={brightness} onChange={setBrightness} min={-100} max={100}/>
               <Slider label="Contrast" value={contrast} onChange={setContrast} min={-100} max={100}/>
               <Slider label="Blur" value={blurAmt} onChange={setBlurAmt} min={0} max={5}/>
               <Slider label="Sharpen" value={sharpenAmt} onChange={setSharpenAmt} min={0} max={10}/>
               <Slider label="Noise" value={noise} onChange={setNoise} min={0} max={100}/>
-              {algorithm.startsWith("Halftone")&&<>
-                <div style={{height:1,background:"#1a1a1a",margin:"12px 0"}}/>
-                <div style={{fontSize:8,color:"#444",letterSpacing:2,marginBottom:12,fontWeight:700}}>HALFTONE</div>
-                <Slider label="Angle" value={halftoneAngle} onChange={setHalftoneAngle} min={0} max={90} unit="deg"/>
+              <Slider label="Gamma" value={gammaCorrect} onChange={setGammaCorrect} min={30} max={300} unit="%"/>
+
+              <div style={{height:1,background:"#1a1a1a",margin:"12px 0"}}/>
+              <div style={{fontSize:8,color:"#444",letterSpacing:2,marginBottom:12,fontWeight:700}}>DITHER CONTROLS</div>
+              <Slider label="Threshold Bias" value={thresholdBias} onChange={setThresholdBias} min={-50} max={50}/>
+
+              {/* Toggle row */}
+              <div style={{display:"flex",gap:6,marginBottom:12,flexWrap:"wrap"}}>
+                <button onClick={()=>setInvertOutput(!invertOutput)} style={{
+                  background:invertOutput?"#ff3e3e":"#161616",
+                  color:invertOutput?"#000":"#666",
+                  border:invertOutput?"none":"1px solid #222",
+                  padding:"4px 10px",fontSize:8,fontFamily:F,cursor:"pointer",
+                  borderRadius:3,fontWeight:600,letterSpacing:0.5
+                }}>INVERT {invertOutput?"ON":"OFF"}</button>
+                {(isED||isNoise)&&<button onClick={()=>setSerpentine(!serpentine)} style={{
+                  background:serpentine?"#ff3e3e":"#161616",
+                  color:serpentine?"#000":"#666",
+                  border:serpentine?"none":"1px solid #222",
+                  padding:"4px 10px",fontSize:8,fontFamily:F,cursor:"pointer",
+                  borderRadius:3,fontWeight:600,letterSpacing:0.5
+                }}>SERPENTINE {serpentine?"ON":"OFF"}</button>}
+              </div>
+
+              {/* Error Diffusion specific */}
+              {isED&&<>
+                <div style={{height:1,background:"#1a1a1a",margin:"8px 0 12px"}}/>
+                <div style={{fontSize:7,color:"#3e8fff55",letterSpacing:2,marginBottom:10,fontWeight:700}}>ERROR DIFFUSION</div>
+                <Slider label="Error Strength" value={errorStrength} onChange={setErrorStrength} min={0} max={200} unit="%"/>
               </>}
-            </>}
+
+              {/* Ordered specific */}
+              {isOrd&&<>
+                <div style={{height:1,background:"#1a1a1a",margin:"8px 0 12px"}}/>
+                <div style={{fontSize:7,color:"#3e8fff55",letterSpacing:2,marginBottom:10,fontWeight:700}}>ORDERED DITHER</div>
+                <Slider label="Spread" value={spreadAmount} onChange={setSpreadAmount} min={10} max={300} unit="%"/>
+              </>}
+
+              {/* Halftone specific */}
+              {isHT&&<>
+                <div style={{height:1,background:"#1a1a1a",margin:"8px 0 12px"}}/>
+                <div style={{fontSize:7,color:"#3e8fff55",letterSpacing:2,marginBottom:10,fontWeight:700}}>HALFTONE</div>
+                <Slider label="Angle" value={halftoneAngle} onChange={setHalftoneAngle} min={0} max={360} unit="°"/>
+                <Slider label="Dot Gain" value={dotGain} onChange={setDotGain} min={-50} max={50}/>
+                <Slider label="Dot Size" value={lineWeight} onChange={setLineWeight} min={30} max={300} unit="%"/>
+              </>}
+
+              {/* Modulation specific */}
+              {isMod&&<>
+                <div style={{height:1,background:"#1a1a1a",margin:"8px 0 12px"}}/>
+                <div style={{fontSize:7,color:"#3e8fff55",letterSpacing:2,marginBottom:10,fontWeight:700}}>MODULATION</div>
+                <Slider label="Frequency" value={fmFrequency} onChange={setFmFrequency} min={10} max={400} unit="%"/>
+                <Slider label="Depth" value={fmDepth} onChange={setFmDepth} min={10} max={200} unit="%"/>
+                {algorithm!=="Contour Modulation"&&<>
+                  <div style={{fontSize:8,color:"#444",letterSpacing:1,marginBottom:6,marginTop:8,fontWeight:600}}>Direction</div>
+                  <div style={{display:"flex",gap:3,marginBottom:8}}>
+                    {["horizontal","vertical","diagonal"].map(d=>(
+                      <button key={d} onClick={()=>setFmDirection(d)} style={{
+                        background:fmDirection===d?"#ff3e3e":"#161616",
+                        color:fmDirection===d?"#000":"#666",
+                        border:fmDirection===d?"none":"1px solid #222",
+                        padding:"3px 8px",fontSize:7.5,fontFamily:F,cursor:"pointer",
+                        borderRadius:3,fontWeight:600,textTransform:"capitalize"
+                      }}>{d}</button>
+                    ))}
+                  </div>
+                </>}
+              </>}
+
+              {/* Pattern specific */}
+              {isPat&&<>
+                <div style={{height:1,background:"#1a1a1a",margin:"8px 0 12px"}}/>
+                <div style={{fontSize:7,color:"#3e8fff55",letterSpacing:2,marginBottom:10,fontWeight:700}}>PATTERN</div>
+                <Slider label="Rotation" value={patternAngle} onChange={setPatternAngle} min={0} max={360} unit="°"/>
+                <Slider label="Line Weight" value={lineWeight} onChange={setLineWeight} min={30} max={300} unit="%"/>
+              </>}
+
+              {/* Noise specific */}
+              {isNoise&&<>
+                <div style={{height:1,background:"#1a1a1a",margin:"8px 0 12px"}}/>
+                <div style={{fontSize:7,color:"#3e8fff55",letterSpacing:2,marginBottom:10,fontWeight:700}}>NOISE / TEXTURE</div>
+                <Slider label="Spread" value={spreadAmount} onChange={setSpreadAmount} min={10} max={300} unit="%"/>
+                {algorithm==="Stipple"&&<Slider label="Cell Size" value={lineWeight} onChange={setLineWeight} min={30} max={300} unit="%"/>}
+              </>}
+
+              {/* Special specific */}
+              {isSpecial&&<>
+                <div style={{height:1,background:"#1a1a1a",margin:"8px 0 12px"}}/>
+                <div style={{fontSize:7,color:"#3e8fff55",letterSpacing:2,marginBottom:10,fontWeight:700}}>SPECIAL</div>
+                {(algorithm==="Spiral"||algorithm==="Concentric")&&<>
+                  <Slider label="Frequency" value={fmFrequency} onChange={setFmFrequency} min={10} max={400} unit="%"/>
+                  {algorithm==="Spiral"&&<Slider label="Arms" value={lineWeight} onChange={setLineWeight} min={30} max={300} unit="%"/>}
+                </>}
+                {algorithm==="Voronoi"&&<>
+                  <Slider label="Cell Size" value={lineWeight} onChange={setLineWeight} min={30} max={300} unit="%"/>
+                  <Slider label="Edge Spread" value={spreadAmount} onChange={setSpreadAmount} min={10} max={300} unit="%"/>
+                </>}
+              </>}
+            </>;
+            })()}
 
             {activeTab==="scale"&&<>
               <div style={{fontSize:8,color:"#444",letterSpacing:2,marginBottom:12,fontWeight:700}}>DPI SCALE</div>
